@@ -3,7 +3,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use laravel::db::{self, col, values};
+use laravel::db::{self, Driver, col, values};
 use laravel::event::Event;
 use laravel::http::client;
 use laravel::time::Timestamp;
@@ -269,13 +269,12 @@ impl Change<'_> {
 
     /// Store the change, unless the row already holds newer information. Runs inside the
     /// caller's transaction.
-    async fn store(&self) -> laravel::Result<String> {
+    async fn store(&self, driver: Driver) -> laravel::Result<String> {
         let key = self.key();
         let row = db::table(ENTITLEMENTS).filter(col("entitlement_key").eq(key.as_str()));
 
-        let mut stored = locked(&row, "last_event_at").await?;
-        if stored.is_none() {
-            let inserted = db::table(ENTITLEMENTS)
+        let inserted = claim(driver, &row, async || {
+            db::table(ENTITLEMENTS)
                 .insert_or_ignore(values! {
                     entitlement_key: key.as_str(),
                     user_id: self.user_id,
@@ -293,13 +292,14 @@ impl Change<'_> {
                     last_event_id: self.event_id,
                     last_event_at: self.at,
                 })
-                .await?;
-            if inserted == 1 {
-                return Ok(key);
-            }
-            stored = locked(&row, "last_event_at").await?;
+                .await
+        })
+        .await?;
+        if inserted {
+            return Ok(key);
         }
 
+        let stored: Option<i64> = row.clone().lock_for_update().value("last_event_at").await?;
         if stored.is_some_and(|stored| stored <= self.at) {
             row.update(values! {
                 app_user_id: self.app_user_id,
@@ -370,10 +370,10 @@ impl RevenueCat {
         let payload = event.body().to_string();
         let default_entitlement = self.config.default_entitlement();
 
-        db::transaction_with_attempts(self.config.transaction_attempts, async |_| {
+        db::transaction_with_attempts(self.config.transaction_attempts, async |tx| {
+            let driver = tx.driver();
             let row = db::table(EVENTS).filter(col("event_key").eq(event_key.as_str()));
-            let mut recorded: Option<EventRow> = locked_row(&row).await?;
-            if recorded.is_none() {
+            claim(driver, &row, async || {
                 db::table(EVENTS)
                     .insert_or_ignore(values! {
                         event_key: event_key.as_str(),
@@ -386,9 +386,10 @@ impl RevenueCat {
                         received_at: received_at,
                         processed_at: None::<i64>,
                     })
-                    .await?;
-                recorded = locked_row(&row).await?;
-            }
+                    .await
+            })
+            .await?;
+            let recorded: Option<EventRow> = row.clone().select(["processed_at"]).lock_for_update().first().await?;
             if recorded.is_some_and(|recorded| recorded.processed_at.is_some()) {
                 return Ok(Handled::Duplicate {
                     event_id: event.id.clone(),
@@ -419,13 +420,13 @@ impl RevenueCat {
                     environment: event.environment.as_deref(),
                     period_type: event.period_type.as_deref(),
                     purchased_at: event.purchased_at_ms,
-                    expires_at: event.expiration_at_ms,
+                    expires_at: event.expires_at_ms(),
                     active: !event.ends_access(),
                     event_type: &event.event_type,
                     event_id: Some(&event.id),
                     at: event.event_timestamp_ms.unwrap_or(received_at),
                 };
-                keys.push(change.store().await?);
+                keys.push(change.store(driver).await?);
             }
 
             row.update(values! { processed_at: now_ms() }).await?;
@@ -517,7 +518,8 @@ impl RevenueCat {
         let mut known = subscriber.app_user_ids();
         known.push(app_user_id.to_owned());
 
-        db::transaction_with_attempts(self.config.transaction_attempts, async |_| {
+        db::transaction_with_attempts(self.config.transaction_attempts, async |tx| {
+            let driver = tx.driver();
             // SQLite can't turn a read lock into a write lock once another writer is waiting, so
             // take the write lock first.
             db::table(ENTITLEMENTS)
@@ -542,7 +544,7 @@ impl RevenueCat {
                     event_id: None,
                     at,
                 };
-                expected.push(change.store().await?);
+                expected.push(change.store(driver).await?);
             }
 
             let rows: Vec<Row> = db::table(ENTITLEMENTS)
@@ -616,20 +618,29 @@ impl RevenueCat {
     }
 }
 
-/// Lock a row for the rest of the transaction and read one column of it.
+/// Lock the row `row` matches for the rest of the transaction, running `insert` first when it is
+/// missing. Returns whether this transaction inserted it.
 ///
-/// The no-op update takes the write lock straight away. Reading with a shared lock first, or
-/// after `insert_or_ignore` met the row, would leave two racing transactions each holding a shared
-/// lock and waiting for the other to let go of it, which MySQL and MariaDB end as a deadlock; and
-/// SQLite can't upgrade a read lock while another writer waits.
-async fn locked(row: &db::Builder, column: &str) -> laravel::Result<Option<i64>> {
+/// On MySQL and MariaDB a locking statement on a missing key also locks the gap around it, and
+/// racing inserts into that gap deadlock, so look with a plain read first. An `insert_or_ignore`
+/// that met a row another transaction just inserted can still deadlock there; the retry then finds
+/// the row. SQLite can't turn a read lock into a write lock while another writer waits, so it
+/// writes first.
+async fn claim(
+    driver: Driver,
+    row: &db::Builder,
+    insert: impl AsyncFnOnce() -> laravel::Result<u64>,
+) -> laravel::Result<bool> {
+    let present = if driver == Driver::Sqlite {
+        row.clone().update(values! { id: col("id") }).await? > 0
+    } else {
+        row.exists().await?
+    };
+    if !present && insert().await? == 1 {
+        return Ok(true);
+    }
     row.clone().update(values! { id: col("id") }).await?;
-    row.clone().lock_for_update().value(column).await
-}
-
-async fn locked_row(row: &db::Builder) -> laravel::Result<Option<EventRow>> {
-    row.clone().update(values! { id: col("id") }).await?;
-    row.clone().select(["processed_at"]).lock_for_update().first().await
+    Ok(false)
 }
 
 async fn rows_by_key(keys: &[String]) -> laravel::Result<Vec<Entitlement>> {

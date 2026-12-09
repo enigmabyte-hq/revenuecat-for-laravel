@@ -61,16 +61,24 @@ impl Subscriber {
                 let purchase = product
                     .as_deref()
                     .and_then(|product| purchase(subscriptions, non_subscriptions, product));
-                // Google Play subscriptions have base plans. Webhooks name the product
-                // `subscription:base_plan`, while this API splits the two, so join them to land
-                // on the same entitlement row.
-                let plan = text(entitlement.get("product_plan_identifier"));
-                let product_id = match (product, plan) {
-                    (Some(product), Some(plan)) if !product.contains(':') => Some(format!("{product}:{plan}")),
-                    (product, _) => product,
-                };
                 let field = |key: &str| purchase.and_then(|purchase| purchase.get(key));
                 let upper = |key: &str| text(field(key)).map(|value| value.to_uppercase());
+                // Google Play subscriptions have base plans. Webhooks name the product
+                // `subscription:base_plan`, while this API splits the two, so join them to land
+                // on the same entitlement row. The App Store also fills in a plan for some
+                // products, but its webhooks name the product alone.
+                let plan = text(entitlement.get("product_plan_identifier"));
+                let product_id = match (product, plan) {
+                    (Some(product), Some(plan))
+                        if upper("store").as_deref() == Some("PLAY_STORE") && !product.contains(':') =>
+                    {
+                        Some(format!("{product}:{plan}"))
+                    }
+                    (product, _) => product,
+                };
+                // During a billing grace period the entitlement keeps access past its expiry.
+                let expires_at_ms = date(entitlement.get("expires_date"))
+                    .map(|expires| expires.max(date(entitlement.get("grace_period_expires_date")).unwrap_or(expires)));
 
                 Some(SubscriberEntitlement {
                     entitlement: identifier,
@@ -82,7 +90,7 @@ impl Subscriber {
                     }),
                     period_type: upper("period_type"),
                     purchased_at_ms: date(entitlement.get("purchase_date")),
-                    expires_at_ms: date(entitlement.get("expires_date")),
+                    expires_at_ms,
                     product_id,
                 })
             })
@@ -231,6 +239,46 @@ mod tests {
         assert_eq!(pro.store.as_deref(), Some("PLAY_STORE"));
         assert_eq!(pro.expires_at_ms, Some(1_827_619_200_250));
         assert_eq!(subscriber.app_user_ids(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn an_app_store_plan_is_not_part_of_the_product_name() {
+        let subscriber = Subscriber::from_response(&json!({
+            "subscriber": {
+                "entitlements": {
+                    "pro": {
+                        "product_identifier": "pro_annual",
+                        "product_plan_identifier": "monthly",
+                        "expires_date": "2027-12-01T00:00:00Z",
+                    },
+                },
+                "subscriptions": { "pro_annual": { "store": "app_store", "product_plan_identifier": "monthly" } },
+            },
+        }))
+        .unwrap();
+
+        assert_eq!(subscriber.entitlements[0].product_id.as_deref(), Some("pro_annual"));
+    }
+
+    #[test]
+    fn a_grace_period_keeps_access_past_the_expiry() {
+        let subscriber = Subscriber::from_response(&json!({
+            "subscriber": {
+                "entitlements": {
+                    "pro": {
+                        "product_identifier": "pro_monthly",
+                        "expires_date": "2019-08-14T21:07:40Z",
+                        "grace_period_expires_date": "2019-08-30T21:07:40Z",
+                    },
+                    "lifetime": { "product_identifier": "onetime", "expires_date": null, "grace_period_expires_date": null },
+                },
+            },
+        }))
+        .unwrap();
+
+        let find = |name: &str| subscriber.entitlements.iter().find(|e| e.entitlement == name).unwrap();
+        assert_eq!(find("pro").expires_at_ms, Some(1_567_199_260_000));
+        assert_eq!(find("lifetime").expires_at_ms, None);
     }
 
     #[test]
