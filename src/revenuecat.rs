@@ -450,7 +450,11 @@ impl RevenueCat {
                     event_id: Some(&event.id),
                     at,
                 };
-                keys.push(change.store(driver).await?);
+                let key = change.store(driver).await?;
+                if event.event_type == "EXPIRATION" {
+                    keys.extend(end_temporary_grant(user_id.as_str(), &entitlement, &key, event, at).await?);
+                }
+                keys.push(key);
             }
             if event.event_type == "TRANSFER" {
                 keys.extend(self.end_transferred(&user_id, event, at).await?);
@@ -756,6 +760,29 @@ async fn end(
     }
 
     Ok(ended)
+}
+
+/// End a user's temporary grant of an entitlement that the store never confirmed, when its
+/// `EXPIRATION` arrives. The expiration may name a product the grant didn't, so it can land on
+/// another row (`stored`).
+async fn end_temporary_grant(
+    user_id: &str,
+    entitlement: &str,
+    stored: &str,
+    event: &WebhookEvent,
+    at: i64,
+) -> laravel::Result<Vec<String>> {
+    end(
+        user_id,
+        |row| {
+            row.entitlement == entitlement
+                && row.entitlement_key != stored
+                && row.last_event_type == "TEMPORARY_ENTITLEMENT_GRANT"
+        },
+        event,
+        at,
+    )
+    .await
 }
 
 /// Lock the row `row` matches for the rest of the transaction, running `insert` first when it is

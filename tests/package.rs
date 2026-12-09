@@ -764,3 +764,22 @@ async fn a_transfer_between_ids_of_the_same_user_ends_nothing(app: Application) 
 
     assert!(has_pro(&app, "42").await);
 }
+
+#[laravel::test(app = create)]
+async fn an_expiration_ends_an_unconfirmed_temporary_grant(app: Application) {
+    let now = now_ms();
+    let grant = json!({
+        "id": "e1",
+        "type": "TEMPORARY_ENTITLEMENT_GRANT",
+        "app_user_id": "42",
+        "entitlement_ids": ["pro"],
+        "store": "APP_STORE",
+        "event_timestamp_ms": now - 1_000,
+    });
+    deliver(&app, &grant).await;
+    assert!(has_pro(&app, "42").await);
+
+    deliver(&app, &purchase("e2", "EXPIRATION", "42", now, Some(now))).await;
+
+    assert!(!has_pro(&app, "42").await);
+}
