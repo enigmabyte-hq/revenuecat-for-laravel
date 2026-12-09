@@ -13,8 +13,12 @@ pub type UsersFuture<'a, T> = Pin<Box<dyn Future<Output = laravel::Result<T>> + 
 /// stores your user id as text beside each entitlement, so integer, UUID and ULID keys all work.
 ///
 /// The default, [`AppUserIdIsUserId`], treats the app user id as the user id. Implement this
-/// trait when they differ, or to check that the user exists, and pass it to
-/// [`RevenueCatServiceProvider::users`](crate::RevenueCatServiceProvider::users):
+/// trait when they differ, or to check that the user exists, and bind it in your application's
+/// `with_services`, which runs after the package's provider:
+///
+/// ```ignore
+/// app.singleton_as(|_| async { Ok(Arc::new(ByPublicId) as Arc<dyn Users>) });
+/// ```
 ///
 /// ```
 /// use revenuecat_for_laravel::{Users, UsersFuture};

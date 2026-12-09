@@ -30,7 +30,7 @@ fn create() -> Application {
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_envs([("DATABASE_URL", database.as_str())])
         .with_providers(|providers| {
-            providers.add(RevenueCatServiceProvider::new());
+            providers.add(RevenueCatServiceProvider);
         })
         .create()
 }

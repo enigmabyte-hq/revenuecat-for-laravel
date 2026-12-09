@@ -32,7 +32,7 @@ Register the provider in `src/app.rs` and run your migrations:
 ```rust
 Application::configure()
     .with_providers(|providers| {
-        providers.add(revenuecat_for_laravel::RevenueCatServiceProvider::new());
+        providers.add(revenuecat_for_laravel::RevenueCatServiceProvider);
     })
 ```
 
@@ -54,10 +54,12 @@ REVENUECAT_SECRET_KEY=sk_...
 
 ## Your users
 
-Your app logs in to RevenueCat with an app user id. By default the package takes that id to be your user id, and ignores RevenueCat's anonymous ids. If yours differ, implement `Users` and pass it to the provider:
+Your app logs in to RevenueCat with an app user id. By default the package takes that id to be your user id, and ignores RevenueCat's anonymous ids. If yours differ, implement `Users` and bind it in `src/app.rs`:
 
 ```rust
-providers.add(RevenueCatServiceProvider::new().users(ByPublicId));
+.with_services(|app| {
+    app.singleton_as(|_| async { Ok(Arc::new(ByPublicId) as Arc<dyn Users>) });
+})
 ```
 
 User ids are stored as text, so integer, UUID and ULID keys all work. An event for someone who isn't one of your users is recorded and answered with 200, and applied if RevenueCat delivers it again once they are.

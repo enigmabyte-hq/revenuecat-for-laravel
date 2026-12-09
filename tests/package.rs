@@ -6,13 +6,15 @@
 
 mod common;
 
-use common::{AUTHORIZATION, body, configure, configure_with, create, now_ms};
+use std::sync::Arc;
+
+use common::{AUTHORIZATION, body, configure, create, now_ms};
 use laravel::db;
 use laravel::event;
 use laravel::http::client;
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
-use revenuecat_for_laravel::{Handled, RevenueCat, RevenueCatServiceProvider, Users, UsersFuture, WebhookProcessed};
+use revenuecat_for_laravel::{Handled, RevenueCat, Users, UsersFuture, WebhookProcessed};
 use serde_json::{Value, json};
 
 const DAY: i64 = 86_400_000;
@@ -287,7 +289,11 @@ impl Users for Prefixed {
 }
 
 fn with_prefixed_users() -> Application {
-    configure_with(RevenueCatServiceProvider::new().users(Prefixed)).create()
+    configure()
+        .with_services(|app| {
+            app.singleton_as(|_| async { Ok(Arc::new(Prefixed) as Arc<dyn Users>) });
+        })
+        .create()
 }
 
 #[laravel::test(app = with_prefixed_users)]

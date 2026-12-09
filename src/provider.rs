@@ -14,39 +14,19 @@ use crate::users::{AppUserIdIsUserId, Users};
 
 laravel::db::migrations!(fn migrations = "database/migrations");
 
-/// Registers the package: its settings, the [`RevenueCat`] service, the `revenuecat_events` and
-/// `revenuecat_entitlements` migrations, the webhook route, and the `revenuecat:refresh` command.
+/// Registers the package: its settings, the [`RevenueCat`] service, the default [`Users`]
+/// binding, the `revenuecat_events` and `revenuecat_entitlements` migrations, the webhook route,
+/// and the `revenuecat:refresh` command.
+///
+/// To map app user ids to your users your own way, bind your [`Users`] in `with_services`,
+/// which runs after the package's providers:
 ///
 /// ```ignore
-/// providers.add(RevenueCatServiceProvider::new().users(MyUsers));
+/// .with_services(|app| {
+///     app.singleton_as(|_| async { Ok(Arc::new(ByPublicId) as Arc<dyn Users>) });
+/// })
 /// ```
-#[derive(Clone)]
-pub struct RevenueCatServiceProvider {
-    users: Arc<dyn Users>,
-}
-
-impl RevenueCatServiceProvider {
-    /// A provider that treats RevenueCat app user ids as your user ids ([`AppUserIdIsUserId`]).
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            users: Arc::new(AppUserIdIsUserId),
-        }
-    }
-
-    /// Map app user ids to your users with your own [`Users`].
-    #[must_use]
-    pub fn users(mut self, users: impl Users) -> Self {
-        self.users = Arc::new(users);
-        self
-    }
-}
-
-impl Default for RevenueCatServiceProvider {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+pub struct RevenueCatServiceProvider;
 
 impl ServiceProvider for RevenueCatServiceProvider {
     fn config(&self, config: &mut Config, env: &Env) {
@@ -57,13 +37,11 @@ impl ServiceProvider for RevenueCatServiceProvider {
         app.discover(env!("CARGO_CRATE_NAME"));
         app.migrations().add(migrations());
 
-        let users = self.users.clone();
-        app.singleton(move |app| {
-            let users = users.clone();
-            async move {
-                let config = app.config().section::<RevenueCatConfig>().clone();
-                Ok(RevenueCat::with_shared_users(config, users))
-            }
+        app.singleton_as(|_| async { Ok(Arc::new(AppUserIdIsUserId) as Arc<dyn Users>) });
+        app.singleton(async |app| {
+            let config = app.config().section::<RevenueCatConfig>().clone();
+            let users = app.resolve::<dyn Users>().await?;
+            Ok(RevenueCat::with_shared_users(config, users))
         });
 
         let config = app.config().section::<RevenueCatConfig>();

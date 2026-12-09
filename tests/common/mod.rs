@@ -26,11 +26,6 @@ pub const AUTHORIZATION: &str = "Bearer test-webhook-authorization";
 /// Each test gets a SQLite file of its own, named after the test's thread, so tests don't wait on
 /// each other's write lock.
 pub fn configure() -> ApplicationBuilder {
-    configure_with(RevenueCatServiceProvider::new())
-}
-
-/// The application under test, with a provider of your choosing.
-pub fn configure_with(provider: RevenueCatServiceProvider) -> ApplicationBuilder {
     let thread = std::thread::current();
     let test: String = thread
         .name()
@@ -51,8 +46,8 @@ pub fn configure_with(provider: RevenueCatServiceProvider) -> ApplicationBuilder
             ("REVENUECAT_WEBHOOK_AUTHORIZATION", AUTHORIZATION),
             ("REVENUECAT_SECRET_KEY", "sk_test_key"),
         ])
-        .with_providers(move |providers| {
-            providers.add(provider.clone());
+        .with_providers(|providers| {
+            providers.add(RevenueCatServiceProvider);
         })
         .refresh_database()
 }
