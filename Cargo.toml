@@ -27,6 +27,7 @@ thiserror = "2"
 # A package has no database driver of its own. The tests bring every driver, and choose by DATABASE_URL.
 laravel-rust = { version = "0.3", default-features = false, features = ["database-sqlite", "database-postgres", "database-mysql"] }
 proptest = "1"
+serde-saphyr = "3"
 
 [lints.rust]
 unsafe_code = "forbid"
