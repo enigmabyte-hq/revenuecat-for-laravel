@@ -618,6 +618,18 @@ impl RevenueCat {
         Ok(replayed)
     }
 
+    /// Delete recorded events applied more than `days` days ago, and return how many. Their
+    /// bodies hold customers' subscriber attributes, which you may not want to keep. Events not
+    /// applied yet are kept for `revenuecat:replay`.
+    pub async fn prune(&self, days: u32) -> laravel::Result<u64> {
+        let before = now_ms() - i64::from(days) * 86_400_000;
+
+        db::table(EVENTS)
+            .filter(col("processed_at").is_not_null() & col("processed_at").lt(before))
+            .delete()
+            .await
+    }
+
     /// Store a [`Subscriber`] you fetched yourself for one of your users, as
     /// [`refresh`](Self::refresh) does. `app_user_id` is the id you asked RevenueCat about.
     pub async fn apply_subscriber(

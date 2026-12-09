@@ -17,7 +17,7 @@ laravel::db::migrations!(fn migrations = "database/migrations");
 
 /// Registers the package: its settings, the [`RevenueCat`] service, the default [`Users`]
 /// binding, the `revenuecat_events` and `revenuecat_entitlements` migrations, the webhook route,
-/// and the `revenuecat:refresh` and `revenuecat:replay` commands.
+/// and the `revenuecat:refresh`, `revenuecat:replay` and `revenuecat:prune` commands.
 ///
 /// Booting fails when `REVENUECAT_WEBHOOK_AUTHORIZATION` is set but shorter than
 /// [`RevenueCatConfig::MIN_WEBHOOK_AUTHORIZATION`].
@@ -126,6 +126,25 @@ pub async fn replay(console: &mut Console, revenuecat: Inject<RevenueCat>) -> la
     console.info(format!(
         "Applied {} events. Still unapplied: {} for unknown customers, {} from other environments, {} in an unsupported format, {} unreadable.",
         replayed.processed, replayed.ignored, replayed.other_environment, replayed.unsupported, replayed.unreadable
+    ));
+
+    Ok(())
+}
+
+/// Delete recorded webhook events applied more than `--days` days ago. Events not applied yet are
+/// kept for `revenuecat:replay`.
+#[command("revenuecat:prune")]
+pub async fn prune(
+    console: &mut Console,
+    revenuecat: Inject<RevenueCat>,
+    /// Keep events applied within this many days.
+    #[arg(long, default_value_t = 90)]
+    days: u32,
+) -> laravel::Result<()> {
+    let deleted = revenuecat.prune(days).await?;
+
+    console.info(format!(
+        "Deleted {deleted} webhook events applied more than {days} days ago."
     ));
 
     Ok(())

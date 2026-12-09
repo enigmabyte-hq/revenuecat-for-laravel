@@ -833,3 +833,23 @@ async fn a_short_webhook_authorization_stops_the_application_from_booting() {
 
     assert!(error.contains("at least 32 characters"), "{error}");
 }
+
+#[laravel::test(app = create)]
+async fn pruning_deletes_only_events_applied_long_ago(app: Application) {
+    let now = now_ms();
+    deliver(&app, &purchase("old", "INITIAL_PURCHASE", "42", now - 100 * DAY, None)).await;
+    deliver(&app, &purchase("new", "RENEWAL", "42", now, None)).await;
+    deliver(&app, &purchase("unapplied", "RENEWAL", "$RCAnonymousID:x", now, None)).await;
+    db::table("revenuecat_events")
+        .filter(db::col("event_id").eq("old"))
+        .update(db::values! { processed_at: now - 91 * DAY })
+        .await
+        .unwrap();
+
+    app.command("revenuecat:prune")
+        .await
+        .assert_successful()
+        .assert_error_output_contains("Deleted 1 webhook events applied more than 90 days ago.");
+
+    assert_eq!(count("revenuecat_events").await, 2);
+}

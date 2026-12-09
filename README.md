@@ -111,7 +111,11 @@ pub async fn welcome_to_pro(event: Event<WebhookProcessed>) -> laravel::Result<(
 
 When RevenueCat moves purchases between users (`TRANSFER`), refresh the user it moved them to from a listener, so they have access before their next renewal.
 
-There is also a `revenuecat:refresh {user}` command.
+## Commands
+
+- `revenuecat:refresh {user}` refreshes one user from RevenueCat's REST API.
+- `revenuecat:replay` applies recorded events that haven't been applied yet.
+- `revenuecat:prune --days 90` deletes recorded events applied more than 90 days ago. Each holds the whole webhook body, including subscriber attributes such as email addresses, so schedule it to keep no more than you need.
 
 ## License
 
