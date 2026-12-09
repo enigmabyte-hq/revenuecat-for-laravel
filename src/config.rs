@@ -94,6 +94,11 @@ mod tests {
 
         assert!(!output.contains("hunter2"));
         assert!(!output.contains("sk_live"));
+        assert!(output.starts_with("RevenueCatConfig {"));
+        assert!(output.contains(r#"webhook_authorization: Some("[redacted]")"#));
+        assert!(output.contains(r#"secret_key: Some("[redacted]")"#));
+        assert!(output.contains(r#"api_url: "https://api.revenuecat.com""#));
+        assert!(output.contains("transaction_attempts: 5"));
     }
 
     #[test]
@@ -106,5 +111,6 @@ mod tests {
 
         assert_eq!(config.webhook_authorization(), None);
         assert_eq!(config.default_entitlement(), Some("pro"));
+        assert_eq!(config.secret_key(), None);
     }
 }

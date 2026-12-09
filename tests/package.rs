@@ -509,3 +509,81 @@ async fn replaying_applies_events_whose_customer_has_since_signed_up(app: Applic
         Replayed::default()
     );
 }
+
+#[laravel::test(app = create)]
+async fn is_active_compares_the_expiry_with_the_current_time(app: Application) {
+    let now = now_ms();
+    deliver(
+        &app,
+        &purchase("e1", "INITIAL_PURCHASE", "42", now - 2 * DAY, Some(now + DAY)),
+    )
+    .await;
+    deliver(
+        &app,
+        &purchase("e2", "INITIAL_PURCHASE", "43", now - 2 * DAY, Some(now - DAY)),
+    )
+    .await;
+    let revenuecat = app.resolve::<RevenueCat>().await;
+
+    assert!(revenuecat.entitlements("42").await.unwrap()[0].is_active());
+    assert!(!revenuecat.entitlements("43").await.unwrap()[0].is_active());
+
+    deliver(&app, &purchase("e3", "EXPIRATION", "42", now - DAY, Some(now + DAY))).await;
+    assert!(!revenuecat.entitlements("42").await.unwrap()[0].is_active());
+}
+
+#[laravel::test(app = create)]
+async fn an_event_without_a_time_counts_as_produced_when_it_arrived(app: Application) {
+    let mut event = purchase("e1", "INITIAL_PURCHASE", "42", now_ms(), None);
+    event.as_object_mut().unwrap().remove("event_timestamp_ms");
+
+    let before = now_ms();
+    deliver(&app, &event).await.assert_ok();
+    let after = now_ms();
+
+    let stored = app.resolve::<RevenueCat>().await.entitlements("42").await.unwrap();
+    let at = stored[0].last_event_at.as_millisecond();
+    assert!((before..=after).contains(&at), "{before} <= {at} <= {after}");
+}
+
+#[laravel::test(app = create)]
+async fn replaying_counts_stored_bodies_it_cannot_read(app: Application) {
+    db::table("revenuecat_events")
+        .insert(db::values! {
+            event_key: "0".repeat(64).as_str(),
+            event_id: "broken",
+            type: "UNKNOWN",
+            payload: "not json",
+            received_at: now_ms(),
+        })
+        .await
+        .unwrap();
+    let revenuecat = app.resolve::<RevenueCat>().await;
+
+    let replayed = revenuecat.replay().await.unwrap();
+
+    assert_eq!(
+        replayed,
+        Replayed {
+            unreadable: 1,
+            ..Replayed::default()
+        }
+    );
+}
+
+#[laravel::test(app = with_prefixed_users)]
+async fn a_refresh_leaves_alone_what_has_already_ended(app: Application) {
+    let now = now_ms();
+    // Ended early by an expiration, and ran out exactly when RevenueCat answered.
+    deliver(&app, &purchase("e1", "INITIAL_PURCHASE", "app-7", now - 3 * DAY, None)).await;
+    deliver(&app, &purchase("e2", "EXPIRATION", "app-7", now - 2 * DAY, None)).await;
+    let mut ran_out = purchase("e3", "RENEWAL", "app-7", now - DAY, Some(now));
+    ran_out["product_id"] = json!("pro_yearly");
+    deliver(&app, &ran_out).await;
+    let _http = client::fake().with("api.revenuecat.com/*", subscriber_response(now, &json!({})));
+
+    let entitlements = app.resolve::<RevenueCat>().await.refresh("7").await.unwrap();
+
+    let types: Vec<&str> = entitlements.iter().map(|e| e.last_event_type.as_str()).collect();
+    assert_eq!(types, ["EXPIRATION", "RENEWAL"]);
+}

@@ -30,7 +30,7 @@ pub const ENDING_EVENTS: [&str; 1] = ["EXPIRATION"];
 
 /// How long a `TEMPORARY_ENTITLEMENT_GRANT` lasts at most. RevenueCat sends it with no expiry
 /// while a store can't confirm a purchase, and the grant lasts at most 24 hours.
-pub const TEMPORARY_GRANT_MS: i64 = 24 * 60 * 60 * 1000;
+pub const TEMPORARY_GRANT_MS: i64 = 86_400_000;
 
 /// Why a webhook body was refused.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -521,5 +521,30 @@ mod tests {
                 .prop_map(|map| Value::Object(map.into_iter().collect())),
             ]
         })
+    }
+
+    #[test]
+    fn times_may_come_as_fractional_numbers() {
+        assert_eq!(millis(Some(&json!(1_601_319_047_000.4_f64))), Some(1_601_319_047_000));
+        assert_eq!(millis(Some(&json!(-1_601_319_047_000.6_f64))), Some(-1_601_319_047_001));
+        assert_eq!(millis(Some(&json!(9.0e15_f64))), None);
+        assert_eq!(millis(Some(&json!(-9.0e15_f64))), None);
+        assert_eq!(millis(Some(&json!("1601319047000"))), None);
+        assert_eq!(millis(None), None);
+    }
+
+    proptest! {
+        #[test]
+        fn fractional_times_round_to_the_nearest_millisecond(value in -8.9e15_f64..8.9e15) {
+            #[allow(clippy::cast_possible_truncation)]
+            let expected = value.round() as i64;
+            prop_assert_eq!(millis(Some(&json!(value))), Some(expected));
+        }
+
+        #[test]
+        fn times_too_large_to_be_exact_are_refused(value in 9.0e15_f64..1.0e300, negative: bool) {
+            let value = if negative { -value } else { value };
+            prop_assert_eq!(millis(Some(&json!(value))), None);
+        }
     }
 }
