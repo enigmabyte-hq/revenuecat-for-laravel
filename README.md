@@ -1,3 +1,100 @@
 # revenuecat-for-laravel
 
-RevenueCat webhooks and entitlements for Laravel for Rust.
+[RevenueCat](https://www.revenuecat.com) webhooks and entitlements for [Laravel for Rust](https://laravel.com/rust). Your mobile apps stay native and sell through the App Store and Google Play. Your Rust backend finds out what each user has paid for and unlocks it.
+
+> [!NOTE]
+> This is a package for **Laravel for Rust** (the `laravel-rust` crate, in beta), not for PHP Laravel. Until 1.0 its API may change between minor versions.
+
+```rust
+if revenuecat.has_active(&user.id.to_string(), "pro").await? {
+    // Show the pro features.
+}
+```
+
+## What it does
+
+RevenueCat sends your backend a webhook for every purchase, renewal, cancellation and expiry. The package serves that webhook, checks its `Authorization` header, records each event once, and keeps a table of entitlements per user. Deliveries can arrive more than once and in any order: an event older than what is already stored for a purchase leaves it alone.
+
+You can also refresh a user straight from RevenueCat's REST API, for example right after a purchase in the app or to repair a missed webhook.
+
+It works on PostgreSQL, MySQL, MariaDB and SQLite.
+
+## Installation
+
+Requires Rust 1.99 and Laravel for Rust 0.3.
+
+```shell
+cargo add revenuecat-for-laravel
+```
+
+Register the provider in `src/app.rs` and run your migrations:
+
+```rust
+Application::configure()
+    .with_providers(|providers| {
+        providers.add(revenuecat_for_laravel::RevenueCatServiceProvider::new());
+    })
+```
+
+Then set the webhook in RevenueCat (Project settings, Integrations, Webhooks) to `https://your-app/api/revenuecat/webhook`, with an authorization header value of your choice, and put the same value in `.env`:
+
+```ini
+REVENUECAT_WEBHOOK_AUTHORIZATION="Bearer a-long-random-value"
+# Only needed to refresh users from RevenueCat's REST API:
+REVENUECAT_SECRET_KEY=sk_...
+```
+
+| Variable | Default | |
+| --- | --- | --- |
+| `REVENUECAT_WEBHOOK_AUTHORIZATION` | none | The header RevenueCat sends. Without it every delivery is refused. |
+| `REVENUECAT_WEBHOOK_PATH` | `/revenuecat/webhook` | Inside your `api` route group. |
+| `REVENUECAT_WEBHOOK_ROUTE` | `true` | `false` to serve the webhook from a route of your own with `handle_webhook`. |
+| `REVENUECAT_SECRET_KEY` | none | A secret API key, for `refresh`. |
+| `REVENUECAT_DEFAULT_ENTITLEMENT` | none | The entitlement for events that name none. |
+
+## Your users
+
+Your app logs in to RevenueCat with an app user id. By default the package takes that id to be your user id, and ignores RevenueCat's anonymous ids. If yours differ, implement `Users` and pass it to the provider:
+
+```rust
+providers.add(RevenueCatServiceProvider::new().users(ByPublicId));
+```
+
+User ids are stored as text, so integer, UUID and ULID keys all work. An event for someone who isn't one of your users is recorded and answered with 200, and applied if RevenueCat delivers it again once they are.
+
+## Reading entitlements
+
+```rust
+let revenuecat: Inject<RevenueCat>;
+
+revenuecat.has_active(user_id, "pro").await?;       // bool
+revenuecat.active_entitlements(user_id).await?;     // what grants access now
+revenuecat.entitlements(user_id).await?;            // everything stored, with store, product and expiry
+revenuecat.refresh(user_id).await?;                 // ask RevenueCat, then store its answer
+```
+
+A cancelled subscription keeps access until its expiry date. An `EXPIRATION` or `SUBSCRIPTION_PAUSED` ends it at once. Events that aren't about entitlements, such as `TEST`, `TRANSFER` or `EXPERIMENT_ENROLLMENT`, are recorded but unlock nothing.
+
+## Reacting to purchases
+
+Each applied event dispatches `WebhookProcessed` after its transaction commits:
+
+```rust
+#[listener]
+pub async fn welcome_to_pro(event: Event<WebhookProcessed>) -> laravel::Result<()> {
+    if event.event.event_type == "INITIAL_PURCHASE" {
+        // Send a receipt, unlock something...
+    }
+    Ok(())
+}
+```
+
+When RevenueCat moves purchases between users (`TRANSFER`), refresh both users from a listener to bring their entitlements up to date.
+
+There is also a `revenuecat:refresh {user}` command.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT) at your option. Copyright (c) 2026 Enigma Byte LLC.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this crate by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.

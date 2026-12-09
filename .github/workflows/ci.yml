@@ -1,0 +1,24 @@
+# The jobs live in enigmabyte-hq/.github, shared by the enigmabyte-hq crates: lint and docs, the
+# suite on SQLite, PostgreSQL, MySQL and MariaDB, and the MSRV check. Pinned to a full commit SHA;
+# Dependabot keeps it current. No job uses a cache, a secret or a writable token, so a pull request
+# from anyone can run this safely.
+name: CI
+
+on:
+    push:
+        branches: [main]
+    pull_request:
+
+permissions:
+    contents: read
+
+concurrency:
+    group: ${{ github.workflow }}-${{ github.ref }}
+    cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+    ci:
+        uses: enigmabyte-hq/.github/.github/workflows/rust-crate-ci.yml@9316bb58cf70a1297ab98957aa7bb7b57671491e # main
+        with:
+            rust-version: '1.100.1' # keep in step with release.yml
+            msrv: '1.99.0' # keep in step with rust-version in Cargo.toml

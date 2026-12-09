@@ -1,0 +1,34 @@
+//! [RevenueCat] webhooks and entitlements, for [Laravel for Rust].
+//!
+//! Register [`RevenueCatServiceProvider`] and point RevenueCat's webhook at the route it adds.
+//! Each event is checked, recorded once, and applied to a table of entitlements per user, in
+//! whatever order deliveries arrive. Ask [`RevenueCat`] whether a user has an entitlement, and
+//! listen for [`WebhookProcessed`] to act on purchases. See the README for a walk-through.
+//!
+//! [RevenueCat]: https://www.revenuecat.com
+//! [Laravel for Rust]: https://laravel.com/rust
+
+mod config;
+mod event;
+mod provider;
+mod revenuecat;
+mod subscriber;
+mod users;
+
+pub use config::RevenueCatConfig;
+pub use event::{ENDING_EVENTS, ENTITLEMENT_EVENTS, InvalidPayload, WebhookEvent};
+pub use provider::{RevenueCatServiceProvider, refresh, webhook};
+pub use revenuecat::{Entitlement, Handled, RevenueCat, SUBSCRIBER_REFRESH, WebhookProcessed};
+pub use subscriber::{Subscriber, SubscriberEntitlement};
+pub use users::{AppUserIdIsUserId, Users, UsersFuture, is_anonymous};
+
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut out, byte| {
+            let _ = write!(out, "{byte:02x}");
+            out
+        })
+}
