@@ -40,7 +40,7 @@ pub struct RevenueCatConfig {
     pub default_entitlement: Option<String>,
 
     /// How many times to try a webhook or refresh when the database picks it as a deadlock
-    /// victim.
+    /// victim, or (MariaDB 11.6 and later) a row it waited for changed under it.
     #[env("REVENUECAT_TRANSACTION_ATTEMPTS", default = 5)]
     pub transaction_attempts: u32,
 }

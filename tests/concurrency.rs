@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 
 const RACERS: usize = 12;
 const ROUNDS: usize = 10;
+const ATTEMPTS: &str = "25";
 const DAY: i64 = 86_400_000;
 
 fn create() -> Application {
@@ -28,7 +29,13 @@ fn create() -> Application {
 
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
-        .with_envs([("DATABASE_URL", database.as_str())])
+        // Every racer waits on the same row. MariaDB 11.6+ (innodb_snapshot_isolation) makes a
+        // waiter retry each time another racer commits a change to that row first, so a racer
+        // may need one attempt per other racer, plus some for deadlocks.
+        .with_envs([
+            ("DATABASE_URL", database.as_str()),
+            ("REVENUECAT_TRANSACTION_ATTEMPTS", ATTEMPTS),
+        ])
         .with_providers(|providers| {
             providers.add(RevenueCatServiceProvider);
         })
