@@ -32,6 +32,12 @@ pub struct RevenueCatServiceProvider;
 impl ServiceProvider for RevenueCatServiceProvider {
     fn config(&self, config: &mut Config, env: &Env) {
         config.discover(env!("CARGO_CRATE_NAME"), env);
+
+        let production = config.app.env.is_production();
+        let section = config.section_mut::<RevenueCatConfig>();
+        if section.environments.is_none() {
+            section.environments = Some(RevenueCatConfig::default_environments(production).to_owned());
+        }
     }
 
     fn register(&self, app: &mut Registrar) {
@@ -97,8 +103,8 @@ pub async fn replay(console: &mut Console, revenuecat: Inject<RevenueCat>) -> la
     let replayed = revenuecat.replay().await?;
 
     console.info(format!(
-        "Applied {} events. Still unapplied: {} for unknown customers, {} in an unsupported format, {} unreadable.",
-        replayed.processed, replayed.ignored, replayed.unsupported, replayed.unreadable
+        "Applied {} events. Still unapplied: {} for unknown customers, {} from other environments, {} in an unsupported format, {} unreadable.",
+        replayed.processed, replayed.ignored, replayed.other_environment, replayed.unsupported, replayed.unreadable
     ));
 
     Ok(())

@@ -49,6 +49,7 @@ REVENUECAT_SECRET_KEY=sk_...
 | Variable | Default | |
 | --- | --- | --- |
 | `REVENUECAT_WEBHOOK_AUTHORIZATION` | none | The header RevenueCat sends. Without it every delivery is refused. |
+| `REVENUECAT_ENVIRONMENTS` | `PRODUCTION` in production, else `PRODUCTION,SANDBOX` | The store environments whose purchases grant access. Production follows `APP_ENV`. |
 | `REVENUECAT_WEBHOOK_PATH` | `/revenuecat/webhook` | Inside your `api` route group. |
 | `REVENUECAT_WEBHOOK_ROUTE` | `true` | `false` to serve the webhook from a route of your own with `handle_webhook`. |
 | `REVENUECAT_SECRET_KEY` | none | A secret API key, for `refresh`. |
@@ -91,6 +92,8 @@ revenuecat.refresh(&user).await?;                   // ask RevenueCat, then stor
 ```
 
 A cancelled subscription keeps access until its expiry date. So does a paused one, until RevenueCat sends the `EXPIRATION`, which ends access at once. A refunded purchase that never expires (RevenueCat sends a `CANCELLATION` without an expiry) loses access at once, and gets it back on a `REFUND_REVERSED`. A `TEMPORARY_ENTITLEMENT_GRANT` lasts a day at most, and a billing grace period keeps access until it ends. Events that aren't about entitlements, such as `TEST`, `TRANSFER` or `EXPERIMENT_ENROLLMENT`, are recorded but unlock nothing.
+
+Purchases from a store environment that `REVENUECAT_ENVIRONMENTS` doesn't list are recorded but grant nothing. By default that means sandbox purchases (from TestFlight, say) count everywhere except where `APP_ENV` is `production`.
 
 ## Reacting to purchases
 

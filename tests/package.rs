@@ -627,3 +627,83 @@ async fn a_refunded_lifetime_purchase_loses_access_until_the_refund_is_reversed(
     deliver(&app, &lifetime("e3", "REFUND_REVERSED", "42", now)).await;
     assert!(has_pro(&app, "42").await);
 }
+
+fn production_only() -> Application {
+    configure()
+        .with_envs([("REVENUECAT_ENVIRONMENTS", "PRODUCTION")])
+        .with_services(|app| {
+            app.singleton_as(|_| async { Ok(Arc::new(Prefixed) as Arc<dyn Users>) });
+        })
+        .create()
+}
+
+#[laravel::test(app = production_only)]
+async fn sandbox_purchases_grant_nothing_unless_accepted(app: Application) {
+    let now = now_ms();
+    let mut sandbox = purchase("e1", "INITIAL_PURCHASE", "app-4", now, Some(now + 30 * DAY));
+    sandbox["environment"] = json!("SANDBOX");
+
+    deliver(&app, &sandbox)
+        .await
+        .assert_ok()
+        .assert_json_path("status", "other_environment");
+
+    assert!(!has_pro(&app, "4").await);
+    assert_eq!(count("revenuecat_entitlements").await, 0);
+    assert_eq!(
+        app.resolve::<RevenueCat>()
+            .await
+            .replay()
+            .await
+            .unwrap()
+            .other_environment,
+        1
+    );
+}
+
+#[laravel::test]
+async fn sandbox_purchases_grant_access_outside_production() {
+    let app = create();
+
+    app.scope(async || {
+        let now = now_ms();
+        let mut sandbox = purchase("e1", "INITIAL_PURCHASE", "42", now, Some(now + 30 * DAY));
+        sandbox["environment"] = json!("SANDBOX");
+
+        deliver(&app, &sandbox).await.assert_json_path("status", "processed");
+
+        assert!(has_pro(&app, "42").await);
+    })
+    .await;
+}
+
+#[laravel::test(app = production_only)]
+async fn a_sandbox_row_stored_earlier_grants_nothing(app: Application) {
+    let now = now_ms();
+    deliver(
+        &app,
+        &purchase("e1", "INITIAL_PURCHASE", "app-4", now, Some(now + 30 * DAY)),
+    )
+    .await;
+    db::table("revenuecat_entitlements")
+        .update(db::values! { environment: "SANDBOX" })
+        .await
+        .unwrap();
+
+    assert!(!has_pro(&app, "4").await);
+}
+
+#[laravel::test(app = production_only)]
+async fn a_refresh_ignores_sandbox_purchases(app: Application) {
+    let now = now_ms();
+    let mut response = subscriber_response(
+        now,
+        &json!({ "pro": { "product_identifier": "pro_monthly", "expires_date": "2999-01-01T00:00:00Z" } }),
+    );
+    response["subscriber"]["subscriptions"] = json!({ "pro_monthly": { "is_sandbox": true, "store": "app_store" } });
+    let _http = client::fake().with("api.revenuecat.com/*", response);
+
+    let entitlements = app.resolve::<RevenueCat>().await.refresh(&user("7")).await.unwrap();
+
+    assert_eq!(entitlements, []);
+}

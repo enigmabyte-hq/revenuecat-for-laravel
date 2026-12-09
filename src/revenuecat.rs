@@ -108,6 +108,15 @@ pub enum Handled {
         /// RevenueCat's event id.
         event_id: String,
     },
+    /// The event comes from a store environment that `REVENUECAT_ENVIRONMENTS` doesn't list, such
+    /// as a sandbox purchase on a production server. The event is recorded, left unapplied for
+    /// `revenuecat:replay`, and answered with 200.
+    OtherEnvironment {
+        /// RevenueCat's event id.
+        event_id: String,
+        /// The event's environment.
+        environment: Option<String>,
+    },
     /// The event was applied. Answered with 200.
     Processed {
         /// RevenueCat's event id.
@@ -127,7 +136,11 @@ impl Handled {
         match self {
             Self::Unauthorized => 401,
             Self::Invalid(_) => 400,
-            Self::Duplicate { .. } | Self::Unsupported { .. } | Self::Ignored { .. } | Self::Processed { .. } => 200,
+            Self::Duplicate { .. }
+            | Self::Unsupported { .. }
+            | Self::Ignored { .. }
+            | Self::OtherEnvironment { .. }
+            | Self::Processed { .. } => 200,
         }
     }
 
@@ -140,6 +153,7 @@ impl Handled {
             Self::Duplicate { .. } => "duplicate",
             Self::Unsupported { .. } => "unsupported",
             Self::Ignored { .. } => "ignored",
+            Self::OtherEnvironment { .. } => "other_environment",
             Self::Processed { .. } => "processed",
         }
     }
@@ -179,6 +193,8 @@ pub struct Replayed {
     pub processed: u64,
     /// Events whose customer still isn't one of your users.
     pub ignored: u64,
+    /// Events from a store environment `REVENUECAT_ENVIRONMENTS` doesn't list.
+    pub other_environment: u64,
     /// Events still in a format this release doesn't understand.
     pub unsupported: u64,
     /// Events another process applied while the replay ran.
@@ -192,6 +208,7 @@ impl Replayed {
         match handled {
             Handled::Processed { .. } => self.processed += 1,
             Handled::Ignored { .. } => self.ignored += 1,
+            Handled::OtherEnvironment { .. } => self.other_environment += 1,
             Handled::Unsupported { .. } => self.unsupported += 1,
             Handled::Duplicate { .. } => self.duplicate += 1,
             Handled::Unauthorized | Handled::Invalid(_) => self.unreadable += 1,
@@ -404,11 +421,8 @@ impl RevenueCat {
                 });
             }
 
-            if !event.is_supported() {
-                return Ok(Handled::Unsupported {
-                    event_id: event.id.clone(),
-                    api_version: event.api_version.clone(),
-                });
+            if let Some(left) = self.left_unapplied(event) {
+                return Ok(left);
             }
 
             let Some(user_id) = self.users.find(&event.app_user_ids()).await? else {
@@ -457,6 +471,25 @@ impl RevenueCat {
         .await
     }
 
+    /// Why an event is recorded but not applied, whoever it is for: a format this release
+    /// doesn't understand, or an environment `REVENUECAT_ENVIRONMENTS` doesn't list.
+    fn left_unapplied(&self, event: &WebhookEvent) -> Option<Handled> {
+        if !event.is_supported() {
+            return Some(Handled::Unsupported {
+                event_id: event.id.clone(),
+                api_version: event.api_version.clone(),
+            });
+        }
+        if !self.config.accepts_environment(event.environment.as_deref()) {
+            return Some(Handled::OtherEnvironment {
+                event_id: event.id.clone(),
+                environment: event.environment.clone(),
+            });
+        }
+
+        None
+    }
+
     /// Ask RevenueCat's REST API for a user's entitlements and store what it says, turning off
     /// any this user had under the same app user ids that RevenueCat no longer lists. Needs
     /// `REVENUECAT_SECRET_KEY`. Returns all the user's entitlements afterwards.
@@ -486,7 +519,8 @@ impl RevenueCat {
 
     /// Apply every recorded event that hasn't been applied yet, oldest first: events for
     /// customers who weren't your users when they arrived, events in a format an earlier release
-    /// didn't understand, and events whose delivery failed part way.
+    /// didn't understand, events from an environment you have since accepted, and events whose
+    /// delivery failed part way.
     pub async fn replay(&self) -> laravel::Result<Replayed> {
         let mut replayed = Replayed::default();
         let mut after = 0_i64;
@@ -538,7 +572,11 @@ impl RevenueCat {
                 .await?;
 
             let mut expected = Vec::new();
-            for entitlement in &subscriber.entitlements {
+            for entitlement in subscriber
+                .entitlements
+                .iter()
+                .filter(|entitlement| self.config.accepts_environment(entitlement.environment.as_deref()))
+            {
                 let change = Change {
                     user_id,
                     entitlement: &entitlement.entitlement,
@@ -613,11 +651,14 @@ impl RevenueCat {
             .collect()
     }
 
-    /// The user's entitlements that grant access now.
+    /// The user's entitlements that grant access now, from a store environment
+    /// `REVENUECAT_ENVIRONMENTS` lists.
     pub async fn active_entitlements(&self, user: &UserId) -> laravel::Result<Vec<Entitlement>> {
         let now = laravel::now().timestamp();
         let mut entitlements = self.entitlements(user).await?;
-        entitlements.retain(|entitlement| entitlement.is_active_at(now));
+        entitlements.retain(|entitlement| {
+            entitlement.is_active_at(now) && self.config.accepts_environment(entitlement.environment.as_deref())
+        });
 
         Ok(entitlements)
     }
@@ -820,7 +861,13 @@ mod tests {
                 event_id: event_id.clone(),
                 api_version: None,
             },
-            Handled::Duplicate { event_id },
+            Handled::Duplicate {
+                event_id: event_id.clone(),
+            },
+            Handled::OtherEnvironment {
+                event_id,
+                environment: None,
+            },
             Handled::Unauthorized,
             Handled::Invalid(InvalidPayload::NotJson),
         ];
@@ -838,7 +885,8 @@ mod tests {
                 ignored: 2,
                 unsupported: 3,
                 duplicate: 4,
-                unreadable: 11
+                other_environment: 5,
+                unreadable: 13
             }
         );
     }

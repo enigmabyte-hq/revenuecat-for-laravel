@@ -39,6 +39,14 @@ pub struct RevenueCatConfig {
     #[env("REVENUECAT_DEFAULT_ENTITLEMENT")]
     pub default_entitlement: Option<String>,
 
+    /// The store environments whose purchases grant access, separated by commas: `PRODUCTION`,
+    /// `SANDBOX`, or both. Events from any other environment are recorded but not applied, so
+    /// `revenuecat:replay` can apply them if you change this later. Unset, the provider chooses
+    /// `PRODUCTION` when `APP_ENV` is `production`, and both everywhere else; a service built with
+    /// [`RevenueCat::new`](crate::RevenueCat::new) accepts only `PRODUCTION`.
+    #[env("REVENUECAT_ENVIRONMENTS")]
+    pub environments: Option<String>,
+
     /// How many times to try a webhook or refresh when the database picks it as a deadlock
     /// victim, or (MariaDB 11.6 and later) a row it waited for changed under it.
     #[env("REVENUECAT_TRANSACTION_ATTEMPTS", default = 5)]
@@ -48,6 +56,24 @@ pub struct RevenueCatConfig {
 impl RevenueCatConfig {
     pub(crate) fn webhook_authorization(&self) -> Option<&str> {
         present(self.webhook_authorization.as_deref())
+    }
+
+    /// The environments accepted when `REVENUECAT_ENVIRONMENTS` isn't set, for an application
+    /// running in production or not.
+    pub(crate) fn default_environments(production: bool) -> &'static str {
+        if production { "PRODUCTION" } else { "PRODUCTION,SANDBOX" }
+    }
+
+    /// Whether purchases in this store environment grant access. One that isn't known (RevenueCat
+    /// leaves it out of some events) is accepted.
+    #[must_use]
+    pub fn accepts_environment(&self, environment: Option<&str>) -> bool {
+        environment.is_none_or(|environment| {
+            present(self.environments.as_deref())
+                .unwrap_or("PRODUCTION")
+                .split(',')
+                .any(|accepted| accepted.trim().eq_ignore_ascii_case(environment.trim()))
+        })
     }
 
     pub(crate) fn secret_key(&self) -> Option<&str> {
@@ -74,6 +100,7 @@ impl fmt::Debug for RevenueCatConfig {
             .field("secret_key", &redacted(&self.secret_key))
             .field("api_url", &self.api_url)
             .field("default_entitlement", &self.default_entitlement)
+            .field("environments", &self.environments)
             .field("transaction_attempts", &self.transaction_attempts)
             .finish()
     }
@@ -99,6 +126,33 @@ mod tests {
         assert!(output.contains(r#"secret_key: Some("[redacted]")"#));
         assert!(output.contains(r#"api_url: "https://api.revenuecat.com""#));
         assert!(output.contains("transaction_attempts: 5"));
+    }
+
+    #[test]
+    fn only_listed_environments_are_accepted() {
+        let production = RevenueCatConfig::default();
+        let both = RevenueCatConfig {
+            environments: Some("PRODUCTION, sandbox".to_owned()),
+            ..RevenueCatConfig::default()
+        };
+
+        assert!(production.accepts_environment(Some("PRODUCTION")));
+        assert!(!production.accepts_environment(Some("SANDBOX")));
+        assert!(production.accepts_environment(None));
+        assert!(both.accepts_environment(Some("SANDBOX")));
+        assert!(!both.accepts_environment(Some("STAGING")));
+    }
+
+    #[test]
+    fn sandbox_purchases_count_by_default_outside_production() {
+        let config = |production| RevenueCatConfig {
+            environments: Some(RevenueCatConfig::default_environments(production).to_owned()),
+            ..RevenueCatConfig::default()
+        };
+
+        assert!(!config(true).accepts_environment(Some("SANDBOX")));
+        assert!(config(false).accepts_environment(Some("SANDBOX")));
+        assert!(config(false).accepts_environment(Some("PRODUCTION")));
     }
 
     #[test]
