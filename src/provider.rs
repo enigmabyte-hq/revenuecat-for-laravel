@@ -16,7 +16,7 @@ laravel::db::migrations!(fn migrations = "database/migrations");
 
 /// Registers the package: its settings, the [`RevenueCat`] service, the default [`Users`]
 /// binding, the `revenuecat_events` and `revenuecat_entitlements` migrations, the webhook route,
-/// and the `revenuecat:refresh` command.
+/// and the `revenuecat:refresh` and `revenuecat:replay` commands.
 ///
 /// To map app user ids to your users your own way, bind your [`Users`] in `with_services`,
 /// which runs after the package's providers:
@@ -84,6 +84,20 @@ pub async fn refresh(
     console.info(format!(
         "Refreshed {} entitlements for user {user}, {active} active.",
         entitlements.len()
+    ));
+
+    Ok(())
+}
+
+/// Apply recorded webhook events that haven't been applied yet: after an upgrade that
+/// understands a new webhook format, or once customers who weren't users have signed up.
+#[command("revenuecat:replay")]
+pub async fn replay(console: &mut Console, revenuecat: Inject<RevenueCat>) -> laravel::Result<()> {
+    let replayed = revenuecat.replay().await?;
+
+    console.info(format!(
+        "Applied {} events. Still unapplied: {} for unknown customers, {} in an unsupported format, {} unreadable.",
+        replayed.processed, replayed.ignored, replayed.unsupported, replayed.unreadable
     ));
 
     Ok(())

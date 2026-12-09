@@ -81,6 +81,14 @@ pub enum Handled {
         /// RevenueCat's event id.
         event_id: String,
     },
+    /// The body is in a webhook format this release doesn't understand. The event is recorded,
+    /// left unapplied for `revenuecat:replay`, and answered with 200.
+    Unsupported {
+        /// RevenueCat's event id.
+        event_id: String,
+        /// The body's `api_version`.
+        api_version: Option<String>,
+    },
     /// None of the event's app user ids is one of your users. The event is recorded, left
     /// unapplied, and answered with 200.
     Ignored {
@@ -106,7 +114,7 @@ impl Handled {
         match self {
             Self::Unauthorized => 401,
             Self::Invalid(_) => 400,
-            Self::Duplicate { .. } | Self::Ignored { .. } | Self::Processed { .. } => 200,
+            Self::Duplicate { .. } | Self::Unsupported { .. } | Self::Ignored { .. } | Self::Processed { .. } => 200,
         }
     }
 
@@ -117,6 +125,7 @@ impl Handled {
             Self::Unauthorized => "unauthorized",
             Self::Invalid(_) => "invalid",
             Self::Duplicate { .. } => "duplicate",
+            Self::Unsupported { .. } => "unsupported",
             Self::Ignored { .. } => "ignored",
             Self::Processed { .. } => "processed",
         }
@@ -148,6 +157,41 @@ impl fmt::Debug for RevenueCat {
             .field("config", &self.config)
             .finish_non_exhaustive()
     }
+}
+
+/// What [`RevenueCat::replay`] did, by outcome.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Replayed {
+    /// Events applied now.
+    pub processed: u64,
+    /// Events whose customer still isn't one of your users.
+    pub ignored: u64,
+    /// Events still in a format this release doesn't understand.
+    pub unsupported: u64,
+    /// Events another process applied while the replay ran.
+    pub duplicate: u64,
+    /// Stored bodies that couldn't be read as events.
+    pub unreadable: u64,
+}
+
+impl Replayed {
+    fn count(&mut self, handled: &Handled) {
+        match handled {
+            Handled::Processed { .. } => self.processed += 1,
+            Handled::Ignored { .. } => self.ignored += 1,
+            Handled::Unsupported { .. } => self.unsupported += 1,
+            Handled::Duplicate { .. } => self.duplicate += 1,
+            Handled::Unauthorized | Handled::Invalid(_) => self.unreadable += 1,
+        }
+    }
+}
+
+const REPLAY_BATCH: u64 = 500;
+
+#[derive(db::FromRow)]
+struct Unapplied {
+    id: i64,
+    payload: String,
 }
 
 #[derive(db::FromRow)]
@@ -323,7 +367,7 @@ impl RevenueCat {
     pub async fn process(&self, event: &WebhookEvent) -> laravel::Result<Handled> {
         let event_key = crate::hex(&Sha256::digest(event.id.as_bytes()));
         let received_at = now_ms();
-        let payload = event.raw.to_string();
+        let payload = event.body().to_string();
         let default_entitlement = self.config.default_entitlement();
 
         db::transaction_with_attempts(self.config.transaction_attempts, async |_| {
@@ -337,6 +381,7 @@ impl RevenueCat {
                         type: event.event_type.as_str(),
                         app_user_id: event.app_user_id.as_deref(),
                         environment: event.environment.as_deref(),
+                        api_version: event.api_version.as_deref(),
                         payload: payload.as_str(),
                         received_at: received_at,
                         processed_at: None::<i64>,
@@ -347,6 +392,13 @@ impl RevenueCat {
             if recorded.is_some_and(|recorded| recorded.processed_at.is_some()) {
                 return Ok(Handled::Duplicate {
                     event_id: event.id.clone(),
+                });
+            }
+
+            if !event.is_supported() {
+                return Ok(Handled::Unsupported {
+                    event_id: event.id.clone(),
+                    api_version: event.api_version.clone(),
                 });
             }
 
@@ -406,7 +458,7 @@ impl RevenueCat {
             .ok_or_else(|| laravel::abort_with(500, "revenuecat-for-laravel: REVENUECAT_SECRET_KEY is not set."))?;
         let app_user_id = self.users.app_user_id(user_id).await?;
         let url = format!(
-            "{}/subscribers/{{app_user_id}}",
+            "{}/v1/subscribers/{{app_user_id}}",
             self.config.api_url.trim_end_matches('/')
         );
 
@@ -421,6 +473,35 @@ impl RevenueCat {
             .ok_or_else(|| laravel::abort_with(502, "RevenueCat answered without a subscriber."))?;
 
         self.apply_subscriber(user_id, &app_user_id, &subscriber).await
+    }
+
+    /// Apply every recorded event that hasn't been applied yet, oldest first: events for
+    /// customers who weren't your users when they arrived, events in a format an earlier release
+    /// didn't understand, and events whose delivery failed part way.
+    pub async fn replay(&self) -> laravel::Result<Replayed> {
+        let mut replayed = Replayed::default();
+        let mut after = 0_i64;
+
+        loop {
+            let batch: Vec<Unapplied> = db::table(EVENTS)
+                .select(["id", "payload"])
+                .filter(col("processed_at").is_null() & col("id").gt(after))
+                .order_by(col("id"))
+                .limit(REPLAY_BATCH)
+                .get()
+                .await?;
+            let Some(last) = batch.last() else { break };
+            after = last.id;
+
+            for unapplied in batch {
+                match WebhookEvent::from_body(unapplied.payload.as_bytes()) {
+                    Ok(event) => replayed.count(&self.process(&event).await?),
+                    Err(_) => replayed.unreadable += 1,
+                }
+            }
+        }
+
+        Ok(replayed)
     }
 
     /// Store a [`Subscriber`] you fetched yourself for one of your users, as

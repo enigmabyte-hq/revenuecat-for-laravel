@@ -14,7 +14,7 @@ use laravel::event;
 use laravel::http::client;
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
-use revenuecat_for_laravel::{Handled, RevenueCat, Users, UsersFuture, WebhookProcessed};
+use revenuecat_for_laravel::{Handled, Replayed, RevenueCat, Users, UsersFuture, WebhookProcessed};
 use serde_json::{Value, json};
 
 const DAY: i64 = 86_400_000;
@@ -438,4 +438,74 @@ async fn the_webhook_can_move_or_be_turned_off() {
         .body("{}")
         .await
         .assert_not_found();
+}
+
+#[laravel::test(app = create)]
+async fn a_body_in_an_unknown_format_is_kept_for_later(app: Application) {
+    let event = purchase("e1", "INITIAL_PURCHASE", "42", now_ms(), None);
+    let future = json!({ "api_version": "2.0", "event": event }).to_string();
+
+    app.post("/api/revenuecat/webhook")
+        .header("authorization", AUTHORIZATION)
+        .body(future)
+        .await
+        .assert_ok()
+        .assert_json_path("status", "unsupported");
+
+    assert_eq!(count("revenuecat_events").await, 1);
+    assert_eq!(count("revenuecat_entitlements").await, 0);
+    let replayed = app.resolve::<RevenueCat>().await.replay().await.unwrap();
+    assert_eq!(replayed.unsupported, 1);
+    assert_eq!(replayed.processed, 0);
+}
+
+static LATE_SIGNED_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Knows the customer `late` only once they have signed up.
+struct SignsUpLate;
+
+impl Users for SignsUpLate {
+    fn find<'a>(&'a self, app_user_ids: &'a [String]) -> UsersFuture<'a, Option<String>> {
+        let signed_up = LATE_SIGNED_UP.load(std::sync::atomic::Ordering::SeqCst);
+        let found = signed_up && app_user_ids.iter().any(|id| id == "late");
+
+        Box::pin(async move { Ok(found.then(|| "late".to_owned())) })
+    }
+
+    fn app_user_id<'a>(&'a self, user_id: &'a str) -> UsersFuture<'a, String> {
+        Box::pin(async move { Ok(user_id.to_owned()) })
+    }
+}
+
+fn with_late_sign_ups() -> Application {
+    configure()
+        .with_services(|app| {
+            app.singleton_as(|_| async { Ok(Arc::new(SignsUpLate) as Arc<dyn Users>) });
+        })
+        .create()
+}
+
+#[laravel::test(app = with_late_sign_ups)]
+async fn replaying_applies_events_whose_customer_has_since_signed_up(app: Application) {
+    let now = now_ms();
+    deliver(&app, &purchase("e1", "INITIAL_PURCHASE", "late", now - 1, None))
+        .await
+        .assert_json_path("status", "ignored");
+    deliver(&app, &purchase("e2", "RENEWAL", "late", now, None))
+        .await
+        .assert_json_path("status", "ignored");
+
+    LATE_SIGNED_UP.store(true, std::sync::atomic::Ordering::SeqCst);
+    app.command("revenuecat:replay")
+        .await
+        .assert_successful()
+        .assert_error_output_contains("Applied 2 events.");
+
+    assert!(has_pro(&app, "late").await);
+    let stored = app.resolve::<RevenueCat>().await.entitlements("late").await.unwrap();
+    assert_eq!(stored[0].last_event_id.as_deref(), Some("e2"));
+    assert_eq!(
+        app.resolve::<RevenueCat>().await.replay().await.unwrap(),
+        Replayed::default()
+    );
 }

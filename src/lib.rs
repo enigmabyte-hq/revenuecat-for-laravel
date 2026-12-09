@@ -17,8 +17,8 @@ mod users;
 
 pub use config::RevenueCatConfig;
 pub use event::{ENDING_EVENTS, ENTITLEMENT_EVENTS, InvalidPayload, WebhookEvent};
-pub use provider::{RevenueCatServiceProvider, refresh, webhook};
-pub use revenuecat::{Entitlement, Handled, RevenueCat, SUBSCRIBER_REFRESH, WebhookProcessed};
+pub use provider::{RevenueCatServiceProvider, refresh, replay, webhook};
+pub use revenuecat::{Entitlement, Handled, Replayed, RevenueCat, SUBSCRIBER_REFRESH, WebhookProcessed};
 pub use subscriber::{Subscriber, SubscriberEntitlement};
 pub use users::{AppUserIdIsUserId, Users, UsersFuture, is_anonymous};
 

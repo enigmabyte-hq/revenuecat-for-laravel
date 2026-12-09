@@ -29,8 +29,9 @@ pub struct RevenueCatConfig {
     #[env("REVENUECAT_SECRET_KEY")]
     pub secret_key: Option<String>,
 
-    /// RevenueCat's REST API, without a trailing slash.
-    #[env("REVENUECAT_API_URL", default = "https://api.revenuecat.com/v1")]
+    /// Where RevenueCat's REST API lives, without a version or a trailing slash. Change it only
+    /// to go through a proxy. The package chooses the API version itself.
+    #[env("REVENUECAT_API_URL", default = "https://api.revenuecat.com")]
     pub api_url: String,
 
     /// The entitlement to record for an event that names none. Unset, such events change no

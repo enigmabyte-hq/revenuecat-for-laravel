@@ -76,6 +76,8 @@ pub struct WebhookEvent {
     pub expiration_at_ms: Option<i64>,
     /// When RevenueCat produced the event.
     pub event_timestamp_ms: Option<i64>,
+    /// The body's `api_version`, if it had one.
+    pub api_version: Option<String>,
     /// The event object exactly as received.
     pub raw: Value,
 }
@@ -89,7 +91,10 @@ impl WebhookEvent {
             .and_then(Value::as_object)
             .ok_or(InvalidPayload::NoEvent)?;
 
-        Self::from_event(event)
+        let mut parsed = Self::from_event(event)?;
+        parsed.api_version = text(payload.get("api_version"));
+
+        Ok(parsed)
     }
 
     /// Read the `event` object of a webhook body.
@@ -126,8 +131,25 @@ impl WebhookEvent {
             purchased_at_ms: time("purchased_at_ms"),
             expiration_at_ms: time("expiration_at_ms"),
             event_timestamp_ms: time("event_timestamp_ms"),
+            api_version: None,
             raw: Value::Object(event.clone()),
         })
+    }
+
+    /// Whether this package understands the body's format: webhook API version 1, or no
+    /// version given. Events in any other format are recorded but not applied, so a later
+    /// release that understands them can apply them with `revenuecat:replay`.
+    #[must_use]
+    pub fn is_supported(&self) -> bool {
+        self.api_version
+            .as_deref()
+            .is_none_or(|version| version == "1" || version.starts_with("1."))
+    }
+
+    /// The webhook body this event came in, rebuilt from its parts.
+    #[must_use]
+    pub fn body(&self) -> Value {
+        serde_json::json!({ "api_version": self.api_version, "event": self.raw })
     }
 
     /// Every app user id the event names, most specific first, each once: the app user id, the
@@ -290,6 +312,22 @@ mod tests {
         assert_eq!(event.entitlements(None), ["pro"]);
         assert_eq!(event.expiration_at_ms, Some(1_767_600_000_000));
         assert!(!event.ends_access());
+    }
+
+    #[test]
+    fn only_version_one_bodies_are_supported() {
+        let read = |version: Value| {
+            let body = json!({ "api_version": version, "event": { "type": "RENEWAL" } });
+            WebhookEvent::from_body(body.to_string().as_bytes()).unwrap()
+        };
+
+        assert!(read(json!("1.0")).is_supported());
+        assert!(read(json!("1")).is_supported());
+        assert!(read(json!("1.3")).is_supported());
+        assert!(read(Value::Null).is_supported());
+        assert!(!read(json!("2.0")).is_supported());
+        assert!(!read(json!("10.0")).is_supported());
+        assert_eq!(read(json!("2.0")).body()["api_version"], "2.0");
     }
 
     #[test]
