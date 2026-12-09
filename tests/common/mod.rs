@@ -183,7 +183,7 @@ fn event_json(base: i64, index: usize, fact: &Fact) -> Value {
 
 /// A stored entitlement, as the model and the database both describe it.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct Stored {
+pub struct Stored {
     user_id: String,
     entitlement: String,
     store: Option<String>,
@@ -395,20 +395,96 @@ fn subscriber(base: i64, user: usize, listed: &[(usize, usize, Option<i64>)], at
     }
 }
 
+/// Deliver the event made from one fact.
+pub async fn deliver(service: &RevenueCat, base: i64, facts: &[Fact], index: usize) -> laravel::Result<Handled> {
+    let Value::Object(event) = event_json(base, index, &facts[index]) else {
+        unreachable!()
+    };
+    let event = WebhookEvent::from_event(&event).map_err(|error| laravel::abort_with(500, error.to_string()))?;
+    service.process(&event).await
+}
+
+/// Every stored entitlement of every user, sorted.
+pub async fn snapshot(service: &RevenueCat) -> Vec<Stored> {
+    let mut rows = Vec::new();
+    for user_id in USERS {
+        rows.extend(service.entitlements(user_id).await.unwrap().iter().map(Stored::from));
+    }
+    rows.sort();
+    rows
+}
+
+/// Oracles that hold after any step, whatever the steps were, without asking the model: no two
+/// rows for the same purchase and entitlement, no row for a customer who never logged in,
+/// `has_active` and `active_entitlements` agreeing with the stored rows, and one event row per
+/// event delivered, with exactly the applied ones marked processed.
+async fn check_invariants(service: &RevenueCat, delivered: &BTreeSet<String>, applied: usize) -> Result<(), String> {
+    let rows = snapshot(service).await;
+    let keys: BTreeSet<Key> = rows.iter().map(key).collect();
+    if keys.len() != rows.len() {
+        return Err(format!("two rows share a purchase and entitlement: {rows:#?}"));
+    }
+    if let Some(row) = rows.iter().find(|row| !USERS.contains(&row.user_id.as_str())) {
+        return Err(format!("a row for someone who isn't a user: {row:?}"));
+    }
+
+    let now = laravel::now().timestamp().as_millisecond();
+    for user_id in USERS {
+        let active = service
+            .active_entitlements(user_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        for entitlement in ENTITLEMENTS {
+            let from_rows = rows.iter().any(|row| {
+                row.user_id == user_id
+                    && row.entitlement == entitlement
+                    && row.active
+                    && row.expires_at.is_none_or(|expires_at| expires_at > now)
+            });
+            let from_active = active.iter().any(|row| row.entitlement == entitlement);
+            let has = service
+                .has_active(user_id, entitlement)
+                .await
+                .map_err(|error| error.to_string())?;
+            if from_rows != from_active || from_rows != has {
+                return Err(format!(
+                    "user {user_id} {entitlement}: rows say {from_rows}, active_entitlements {from_active}, has_active {has}"
+                ));
+            }
+        }
+    }
+
+    let events = laravel::db::table("revenuecat_events")
+        .count()
+        .await
+        .map_err(|error| error.to_string())?;
+    let processed = laravel::db::table("revenuecat_events")
+        .filter(laravel::db::col("processed_at").is_not_null())
+        .count()
+        .await
+        .map_err(|error| error.to_string())?;
+    if events != delivered.len() as u64 || processed != applied as u64 {
+        return Err(format!(
+            "{events} event rows ({processed} processed) for {} delivered ({applied} applied)",
+            delivered.len()
+        ));
+    }
+
+    Ok(())
+}
+
 /// Play the steps against the model and the service, and compare after every step: the outcome,
 /// every stored row of both users, and whether each user has each entitlement now.
 pub async fn play(service: &RevenueCat, facts: &[Fact], steps: &[Step]) -> Result<(), String> {
     let base = now_ms();
     let mut model = Model::default();
+    let mut delivered = BTreeSet::new();
 
     for (number, step) in steps.iter().enumerate() {
         let (expected, actual) = match step {
             Step::Deliver(index) => {
-                let event = event_json(base, *index, &facts[*index]);
-                let Value::Object(event) = event else { unreachable!() };
-                let event = WebhookEvent::from_event(&event).map_err(|error| error.to_string())?;
-                let handled = service
-                    .process(&event)
+                delivered.insert(format!("event-{index}"));
+                let handled = deliver(service, base, facts, *index)
                     .await
                     .map_err(|error| format!("step {number}: {error}"))?;
                 let actual = match handled {
@@ -471,7 +547,46 @@ pub async fn play(service: &RevenueCat, facts: &[Fact], steps: &[Step]) -> Resul
                 }
             }
         }
+        check_invariants(service, &delivered, model.processed.len())
+            .await
+            .map_err(|error| format!("step {number} ({step:?}): {error}"))?;
+    }
+
+    // Replaying every delivered event changes nothing: applied ones are duplicates, and ones for
+    // customers who never logged in are still ignored.
+    let before = snapshot(service).await;
+    for index in 0..facts.len() {
+        if !delivered.contains(&format!("event-{index}")) {
+            continue;
+        }
+        let handled = deliver(service, base, facts, index)
+            .await
+            .map_err(|error| error.to_string())?;
+        let expected_ignored = facts[index].user.is_none();
+        match handled {
+            Handled::Duplicate { .. } if !expected_ignored => {}
+            Handled::Ignored { .. } if expected_ignored => {}
+            other => return Err(format!("replaying event-{index} gave {other:?}")),
+        }
+    }
+    if snapshot(service).await != before {
+        return Err("replaying the delivered events changed the stored entitlements".to_owned());
     }
 
     Ok(())
+}
+
+/// Facts, an order to deliver all of them in, and some repeats, for the order oracle.
+pub fn shuffled_deliveries() -> impl Strategy<Value = (Vec<Fact>, Vec<usize>)> {
+    prop::collection::vec(fact(), 1..12).prop_flat_map(|facts| {
+        let count = facts.len();
+        let order = Just((0..count).collect::<Vec<_>>()).prop_shuffle();
+        let repeats = prop::collection::vec(0..count, 0..6);
+        (Just(facts), (order, repeats)).prop_map(|(facts, (mut order, repeats))| {
+            for (position, repeat) in repeats.into_iter().enumerate() {
+                order.insert((position * 3) % (order.len() + 1), repeat);
+            }
+            (facts, order)
+        })
+    })
 }

@@ -41,3 +41,45 @@ async fn the_service_agrees_with_the_model() {
     })
     .await;
 }
+
+/// An oracle that needs no model: delivering the same events in any order, with repeats, leaves
+/// exactly the table that delivering each once in order does.
+#[laravel::test]
+async fn the_order_of_deliveries_does_not_matter() {
+    let app = common::create();
+    let mut runner = TestRunner::new(Config::default());
+    let inputs = common::shuffled_deliveries();
+
+    app.scope(async || {
+        let service = app.resolve::<RevenueCat>().await;
+        let clear = async || {
+            db::table("revenuecat_events").delete().await.unwrap();
+            db::table("revenuecat_entitlements").delete().await.unwrap();
+        };
+
+        for case in 0..cases() {
+            let (facts, shuffled) = inputs.new_tree(&mut runner).unwrap().current();
+            let base = common::now_ms();
+
+            clear().await;
+            for index in 0..facts.len() {
+                common::deliver(&service, base, &facts, index).await.unwrap();
+            }
+            let in_order = common::snapshot(&service).await;
+
+            clear().await;
+            for &index in &shuffled {
+                common::deliver(&service, base, &facts, index).await.unwrap();
+            }
+            let reordered = common::snapshot(&service).await;
+
+            assert_eq!(
+                in_order, reordered,
+                "case {case}\nfacts: {facts:#?}\norder: {shuffled:?}"
+            );
+        }
+
+        clear().await;
+    })
+    .await;
+}
