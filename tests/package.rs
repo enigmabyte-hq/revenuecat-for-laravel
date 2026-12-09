@@ -606,3 +606,24 @@ async fn a_refresh_leaves_alone_what_has_already_ended(app: Application) {
     let types: Vec<&str> = entitlements.iter().map(|e| e.last_event_type.as_str()).collect();
     assert_eq!(types, ["EXPIRATION", "RENEWAL"]);
 }
+
+fn lifetime(id: &str, event_type: &str, user: &str, at: i64) -> Value {
+    let mut event = purchase(id, event_type, user, at, None);
+    event["product_id"] = json!("pro_lifetime");
+    event
+}
+
+#[laravel::test(app = create)]
+async fn a_refunded_lifetime_purchase_loses_access_until_the_refund_is_reversed(app: Application) {
+    let now = now_ms();
+    deliver(&app, &lifetime("e1", "NON_RENEWING_PURCHASE", "42", now - 2 * DAY)).await;
+    assert!(has_pro(&app, "42").await);
+
+    let mut refund = lifetime("e2", "CANCELLATION", "42", now - DAY);
+    refund["cancel_reason"] = json!("CUSTOMER_SUPPORT");
+    deliver(&app, &refund).await.assert_json_path("status", "processed");
+    assert!(!has_pro(&app, "42").await);
+
+    deliver(&app, &lifetime("e3", "REFUND_REVERSED", "42", now)).await;
+    assert!(has_pro(&app, "42").await);
+}

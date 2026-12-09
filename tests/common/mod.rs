@@ -301,7 +301,8 @@ impl Model {
                 app_user_id: Some(USERS[user].to_owned()),
                 purchased_at: Some(base - 40 * DAY),
                 expires_at: fact.expires_in_days.map(|days| base + days * DAY),
-                active: event_type != "EXPIRATION",
+                // A cancellation of a purchase that never expires is its refund.
+                active: event_type != "EXPIRATION" && !(event_type == "CANCELLATION" && fact.expires_in_days.is_none()),
                 last_event_type: event_type.to_owned(),
                 last_event_id: Some(id.clone()),
                 last_event_at: moment(base, fact.at_offset, index),

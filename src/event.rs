@@ -27,7 +27,8 @@ pub const ENTITLEMENT_EVENTS: [&str; 12] = [
 /// Event types that end access at once, whatever the expiry date says. Every other entitlement
 /// event leaves access on until the expiry date: a cancelled subscription runs to the end of the
 /// period it was paid for, and a `SUBSCRIPTION_PAUSED` subscription pauses at the end of its
-/// period, when RevenueCat sends an `EXPIRATION`.
+/// period, when RevenueCat sends an `EXPIRATION`. A `CANCELLATION` without an expiry also ends
+/// access at once: it is the refund of a purchase that never expires.
 pub const ENDING_EVENTS: [&str; 1] = ["EXPIRATION"];
 
 /// How long a `TEMPORARY_ENTITLEMENT_GRANT` lasts at most. RevenueCat sends it with no expiry
@@ -194,10 +195,12 @@ impl WebhookEvent {
         ENTITLEMENT_EVENTS.contains(&self.event_type.as_str())
     }
 
-    /// Whether this event ends access at once.
+    /// Whether this event ends access at once: an `EXPIRATION`, or a `CANCELLATION` of a purchase
+    /// that never expires, which RevenueCat sends when such a purchase is refunded.
     #[must_use]
     pub fn ends_access(&self) -> bool {
         ENDING_EVENTS.contains(&self.event_type.as_str())
+            || (self.event_type == "CANCELLATION" && self.expiration_at_ms.is_none())
     }
 
     /// When the access this event grants ends, if it ever does: the expiry, or the end of a later
@@ -333,6 +336,13 @@ mod tests {
             "expiration_at_ms": at + 2 * TEMPORARY_GRANT_MS,
         }));
         assert_eq!(longer.expires_at_ms(), Some(at + TEMPORARY_GRANT_MS));
+    }
+
+    #[test]
+    fn a_refund_of_a_purchase_that_never_expires_ends_access() {
+        assert!(event(json!({ "type": "CANCELLATION" })).ends_access());
+        assert!(!event(json!({ "type": "CANCELLATION", "expiration_at_ms": 1_601_336_705_000_i64 })).ends_access());
+        assert!(!event(json!({ "type": "REFUND_REVERSED" })).ends_access());
     }
 
     #[test]

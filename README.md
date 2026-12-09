@@ -90,7 +90,7 @@ revenuecat.entitlements(&user).await?;              // everything stored, with s
 revenuecat.refresh(&user).await?;                   // ask RevenueCat, then store its answer
 ```
 
-A cancelled subscription keeps access until its expiry date. So does a paused one, until RevenueCat sends the `EXPIRATION`, which ends access at once. A `TEMPORARY_ENTITLEMENT_GRANT` lasts a day at most, and a billing grace period keeps access until it ends. Events that aren't about entitlements, such as `TEST`, `TRANSFER` or `EXPERIMENT_ENROLLMENT`, are recorded but unlock nothing.
+A cancelled subscription keeps access until its expiry date. So does a paused one, until RevenueCat sends the `EXPIRATION`, which ends access at once. A refunded purchase that never expires (RevenueCat sends a `CANCELLATION` without an expiry) loses access at once, and gets it back on a `REFUND_REVERSED`. A `TEMPORARY_ENTITLEMENT_GRANT` lasts a day at most, and a billing grace period keeps access until it ends. Events that aren't about entitlements, such as `TEST`, `TRANSFER` or `EXPERIMENT_ENROLLMENT`, are recorded but unlock nothing.
 
 ## Reacting to purchases
 
