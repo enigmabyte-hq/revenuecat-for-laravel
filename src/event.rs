@@ -1,5 +1,7 @@
 //! Webhook events, read from the JSON RevenueCat sends.
 
+use std::fmt;
+
 use serde::Serialize;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -51,7 +53,10 @@ pub enum InvalidPayload {
 
 /// One webhook event. Text fields are trimmed, and blank ones are `None`. Times are milliseconds
 /// since the Unix epoch, as RevenueCat sends them.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+///
+/// Its `Debug` output leaves out [`raw`](Self::raw), whose subscriber attributes can hold email
+/// addresses, phone numbers and device ids.
+#[derive(Clone, PartialEq, Eq, Serialize)]
 pub struct WebhookEvent {
     /// RevenueCat's event id. An event without one gets a SHA-256 of its JSON instead, so a
     /// repeated delivery still has the same id.
@@ -255,6 +260,30 @@ impl WebhookEvent {
     }
 }
 
+impl fmt::Debug for WebhookEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebhookEvent")
+            .field("id", &self.id)
+            .field("event_type", &self.event_type)
+            .field("app_user_id", &self.app_user_id)
+            .field("original_app_user_id", &self.original_app_user_id)
+            .field("aliases", &self.aliases)
+            .field("transferred_from", &self.transferred_from)
+            .field("transferred_to", &self.transferred_to)
+            .field("product_id", &self.product_id)
+            .field("entitlement_ids", &self.entitlement_ids)
+            .field("store", &self.store)
+            .field("environment", &self.environment)
+            .field("period_type", &self.period_type)
+            .field("purchased_at_ms", &self.purchased_at_ms)
+            .field("expiration_at_ms", &self.expiration_at_ms)
+            .field("grace_period_expiration_at_ms", &self.grace_period_expiration_at_ms)
+            .field("event_timestamp_ms", &self.event_timestamp_ms)
+            .field("api_version", &self.api_version)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Feeds a JSON value to the hasher with object keys sorted, so the same event hashes the same
 /// whatever order its keys arrived in.
 fn canonical(value: &Value, hasher: &mut Sha256) {
@@ -364,6 +393,19 @@ mod tests {
         let grant = event(json!({ "type": "TEMPORARY_ENTITLEMENT_GRANT" }));
         assert_eq!(grant.expires_at_ms(), None);
         assert_eq!(grant.expires_at_ms_given(Some(1_000)), Some(1_000 + TEMPORARY_GRANT_MS));
+    }
+
+    #[test]
+    fn debug_output_leaves_out_the_subscriber_attributes() {
+        let event = event(json!({
+            "type": "RENEWAL",
+            "subscriber_attributes": { "$email": { "value": "someone@example.com" } },
+        }));
+        let output = format!("{event:?}");
+
+        assert!(output.starts_with("WebhookEvent { id: "));
+        assert!(output.contains(r#"event_type: "RENEWAL""#));
+        assert!(!output.contains("someone@example.com"));
     }
 
     #[test]
