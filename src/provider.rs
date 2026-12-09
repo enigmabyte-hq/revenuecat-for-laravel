@@ -1,0 +1,104 @@
+//! Wires the package into an application.
+
+use std::sync::Arc;
+
+use laravel::config::{Config, Env};
+use laravel::console::{Console, command};
+use laravel::container::{Inject, Registrar};
+use laravel::foundation::ServiceProvider;
+use laravel::prelude::*;
+
+use crate::config::RevenueCatConfig;
+use crate::revenuecat::RevenueCat;
+use crate::users::{AppUserIdIsUserId, Users};
+
+laravel::db::migrations!(fn migrations = "database/migrations");
+
+/// Registers the package: its settings, the [`RevenueCat`] service, the default [`Users`]
+/// binding, the `revenuecat_events` and `revenuecat_entitlements` migrations, the webhook route,
+/// and the `revenuecat:refresh` and `revenuecat:replay` commands.
+///
+/// To map app user ids to your users your own way, bind your [`Users`] in `with_services`,
+/// which runs after the package's providers:
+///
+/// ```ignore
+/// .with_services(|app| {
+///     app.singleton_as(|_| async { Ok(Arc::new(ByPublicId) as Arc<dyn Users>) });
+/// })
+/// ```
+pub struct RevenueCatServiceProvider;
+
+impl ServiceProvider for RevenueCatServiceProvider {
+    fn config(&self, config: &mut Config, env: &Env) {
+        config.discover(env!("CARGO_CRATE_NAME"), env);
+    }
+
+    fn register(&self, app: &mut Registrar) {
+        app.discover(env!("CARGO_CRATE_NAME"));
+        app.migrations().add(migrations());
+
+        app.singleton_as(|_| async { Ok(Arc::new(AppUserIdIsUserId) as Arc<dyn Users>) });
+        app.singleton(async |app| {
+            let config = app.config().section::<RevenueCatConfig>().clone();
+            let users = app.resolve::<dyn Users>().await?;
+            Ok(RevenueCat::with_shared_users(config, users))
+        });
+
+        let config = app.config().section::<RevenueCatConfig>();
+        if config.webhook_route {
+            let path = config.webhook_path.trim().to_owned();
+            app.routing().api(move |route| {
+                route.post(&path, webhook);
+            });
+        }
+    }
+}
+
+/// `POST` from RevenueCat: checks the `Authorization` header, then records and applies the event.
+/// Answers `{"status": "..."}` with 401, 400 or 200, as [`Handled::status`](crate::Handled::status)
+/// says.
+pub async fn webhook(revenuecat: Inject<RevenueCat>, request: Request) -> laravel::Result<Response> {
+    let body = request.content().cloned().unwrap_or_default();
+    let handled = revenuecat
+        .handle_webhook(request.header("authorization"), &body)
+        .await?;
+    let status = StatusCode::from_u16(handled.status()).unwrap_or(StatusCode::OK);
+
+    Ok((status, Json(serde_json::json!({ "status": handled.as_str() }))).into_response())
+}
+
+/// Refresh a user's entitlements from RevenueCat's REST API.
+#[command("revenuecat:refresh")]
+pub async fn refresh(
+    console: &mut Console,
+    revenuecat: Inject<RevenueCat>,
+    /// Your user id.
+    user: String,
+) -> laravel::Result<()> {
+    let entitlements = revenuecat.refresh(&user).await?;
+    let active = entitlements
+        .iter()
+        .filter(|entitlement| entitlement.is_active())
+        .count();
+
+    console.info(format!(
+        "Refreshed {} entitlements for user {user}, {active} active.",
+        entitlements.len()
+    ));
+
+    Ok(())
+}
+
+/// Apply recorded webhook events that haven't been applied yet: after an upgrade that
+/// understands a new webhook format, or once customers who weren't users have signed up.
+#[command("revenuecat:replay")]
+pub async fn replay(console: &mut Console, revenuecat: Inject<RevenueCat>) -> laravel::Result<()> {
+    let replayed = revenuecat.replay().await?;
+
+    console.info(format!(
+        "Applied {} events. Still unapplied: {} for unknown customers, {} in an unsupported format, {} unreadable.",
+        replayed.processed, replayed.ignored, replayed.unsupported, replayed.unreadable
+    ));
+
+    Ok(())
+}

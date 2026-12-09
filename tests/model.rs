@@ -1,0 +1,85 @@
+//! Model-based and property-based tests through the real database.
+//!
+//! Every test here runs on whichever database `DATABASE_URL` names, and CI runs the file once per
+//! supported database, so a difference between them shows up as a disagreement with the model.
+
+mod common;
+
+use laravel::db;
+use proptest::strategy::{Strategy, ValueTree};
+use proptest::test_runner::{Config, TestRunner};
+use revenuecat_for_laravel::RevenueCat;
+
+/// How many random cases each test plays. Raise it with `REVENUECAT_TEST_CASES` for a longer run.
+fn cases() -> u32 {
+    std::env::var("REVENUECAT_TEST_CASES")
+        .ok()
+        .and_then(|cases| cases.parse().ok())
+        .unwrap_or(100)
+}
+
+/// Random deliveries (repeated, out of order, for unknown customers, of every kind) and refreshes
+/// leave the service and the reference model in agreement at every step.
+#[laravel::test]
+async fn the_service_agrees_with_the_model() {
+    let app = common::create();
+    let mut runner = TestRunner::new(Config::default());
+    let inputs = common::steps();
+
+    app.scope(async || {
+        let service = app.resolve::<RevenueCat>().await;
+
+        for case in 0..cases() {
+            let (facts, steps) = inputs.new_tree(&mut runner).unwrap().current();
+            db::table("revenuecat_events").delete().await.unwrap();
+            db::table("revenuecat_entitlements").delete().await.unwrap();
+
+            if let Err(disagreement) = common::play(&service, &facts, &steps).await {
+                panic!("case {case}: {disagreement}\nfacts: {facts:#?}\nsteps: {steps:#?}");
+            }
+        }
+    })
+    .await;
+}
+
+/// An oracle that needs no model: delivering the same events in any order, with repeats, leaves
+/// exactly the table that delivering each once in order does.
+#[laravel::test]
+async fn the_order_of_deliveries_does_not_matter() {
+    let app = common::create();
+    let mut runner = TestRunner::new(Config::default());
+    let inputs = common::shuffled_deliveries();
+
+    app.scope(async || {
+        let service = app.resolve::<RevenueCat>().await;
+        let clear = async || {
+            db::table("revenuecat_events").delete().await.unwrap();
+            db::table("revenuecat_entitlements").delete().await.unwrap();
+        };
+
+        for case in 0..cases() {
+            let (facts, shuffled) = inputs.new_tree(&mut runner).unwrap().current();
+            let base = common::now_ms();
+
+            clear().await;
+            for index in 0..facts.len() {
+                common::deliver(&service, base, &facts, index).await.unwrap();
+            }
+            let in_order = common::snapshot(&service).await;
+
+            clear().await;
+            for &index in &shuffled {
+                common::deliver(&service, base, &facts, index).await.unwrap();
+            }
+            let reordered = common::snapshot(&service).await;
+
+            assert_eq!(
+                in_order, reordered,
+                "case {case}\nfacts: {facts:#?}\norder: {shuffled:?}"
+            );
+        }
+
+        clear().await;
+    })
+    .await;
+}

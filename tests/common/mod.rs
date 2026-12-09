@@ -1,0 +1,587 @@
+//! The test application, webhook bodies, and a reference model of the entitlements table with a
+//! runner that plays the same random steps against the model and the real service and fails on
+//! the first step where they disagree.
+//!
+//! The model is written for clarity, not speed, and shares no logic with the crate: it restates
+//! the rules from the README in the plainest way it can.
+
+#![allow(dead_code)]
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use laravel::foundation::ApplicationBuilder;
+use laravel::testing::prelude::*;
+use laravel::time::Timestamp;
+use proptest::prelude::*;
+use revenuecat_for_laravel::{
+    Entitlement, Handled, RevenueCat, RevenueCatServiceProvider, Subscriber, SubscriberEntitlement, WebhookEvent,
+};
+use serde_json::{Value, json};
+
+pub const AUTHORIZATION: &str = "Bearer test-webhook-authorization";
+
+/// The application under test. It uses SQLite unless `DATABASE_URL` names another database, which
+/// is how CI runs the same tests on PostgreSQL, MySQL and MariaDB.
+///
+/// Each test gets a SQLite file of its own, named after the test's thread, so tests don't wait on
+/// each other's write lock.
+pub fn configure() -> ApplicationBuilder {
+    let thread = std::thread::current();
+    let test: String = thread
+        .name()
+        .unwrap_or("main")
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let sqlite = format!(
+        "sqlite://{}/target/tests-{test}.sqlite?mode=rwc",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let database = std::env::var("DATABASE_URL").unwrap_or(sqlite);
+
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("DATABASE_URL", database.as_str()),
+            ("REVENUECAT_WEBHOOK_AUTHORIZATION", AUTHORIZATION),
+            ("REVENUECAT_SECRET_KEY", "sk_test_key"),
+        ])
+        .with_providers(|providers| {
+            providers.add(RevenueCatServiceProvider);
+        })
+        .refresh_database()
+}
+
+pub fn create() -> Application {
+    configure().create()
+}
+
+/// A webhook body around one event.
+pub fn body(event: &Value) -> String {
+    json!({ "api_version": "1.0", "event": event }).to_string()
+}
+
+/// Milliseconds since the Unix epoch, now.
+pub fn now_ms() -> i64 {
+    laravel::now().timestamp().as_millisecond()
+}
+
+const DAY: i64 = 86_400_000;
+const USERS: [&str; 2] = ["1", "user-b"];
+const PRODUCTS: [(&str, &str); 3] = [
+    ("APP_STORE", "pro_monthly"),
+    ("PLAY_STORE", "pro_monthly"),
+    ("STRIPE", "lifetime"),
+];
+const ENTITLEMENTS: [&str; 2] = ["pro", "ads_free"];
+const TYPES: [&str; 9] = [
+    "INITIAL_PURCHASE",
+    "RENEWAL",
+    "CANCELLATION",
+    "UNCANCELLATION",
+    "EXPIRATION",
+    "BILLING_ISSUE",
+    "SUBSCRIPTION_PAUSED",
+    "TEST",
+    "TRANSFER",
+];
+
+/// One generated event or refresh. Each carries its own time, distinct from every other one in a
+/// case, so which one is newer is never a tie.
+#[derive(Clone, Debug)]
+pub struct Fact {
+    /// Index into `USERS`, or `None` for a customer who never logged in.
+    user: Option<usize>,
+    product: usize,
+    entitlements: Vec<usize>,
+    event_type: usize,
+    /// Days from now the purchase expires: negative in the past, `None` never.
+    expires_in_days: Option<i64>,
+    at_offset: i64,
+}
+
+#[derive(Clone, Debug)]
+pub enum Step {
+    /// Deliver the event made from the fact with this index.
+    Deliver(usize),
+    /// Ask for one user's entitlements from RevenueCat, which lists these facts' purchases.
+    Refresh {
+        user: usize,
+        listed: Vec<usize>,
+        at_offset: i64,
+    },
+}
+
+fn fact() -> impl Strategy<Value = Fact> {
+    (
+        prop_oneof![6 => (0..USERS.len()).prop_map(Some), 1 => Just(None)],
+        0..PRODUCTS.len(),
+        prop::collection::btree_set(0..ENTITLEMENTS.len(), 0..=2),
+        0..TYPES.len(),
+        prop_oneof![Just(None), (-30_i64..=-2).prop_map(Some), (2_i64..=60).prop_map(Some)],
+        0_i64..1_000,
+    )
+        .prop_map(
+            |(user, product, entitlements, event_type, expires_in_days, at_offset)| Fact {
+                user,
+                product,
+                entitlements: entitlements.into_iter().collect(),
+                event_type,
+                expires_in_days,
+                at_offset,
+            },
+        )
+}
+
+/// Facts, and steps that deliver them (some more than once, in any order) and refresh users.
+pub fn steps() -> impl Strategy<Value = (Vec<Fact>, Vec<Step>)> {
+    prop::collection::vec(fact(), 1..12).prop_flat_map(|facts| {
+        let count = facts.len();
+        let step = prop_oneof![
+            6 => (0..count).prop_map(Step::Deliver),
+            1 => (0..USERS.len(), prop::collection::vec(0..count, 0..4), 0_i64..1_000)
+                .prop_map(|(user, listed, at_offset)| Step::Refresh { user, listed, at_offset }),
+        ];
+
+        (Just(facts), prop::collection::vec(step, 1..30))
+    })
+}
+
+/// When a fact (or refresh) happened: distinct for each index, in a random order.
+fn moment(base: i64, offset: i64, index: usize) -> i64 {
+    base + offset * 1_000 + i64::try_from(index).unwrap()
+}
+
+fn event_json(base: i64, index: usize, fact: &Fact) -> Value {
+    let (store, product) = PRODUCTS[fact.product];
+    let app_user_id = match fact.user {
+        Some(user) => USERS[user].to_owned(),
+        None => format!("$RCAnonymousID:{index}"),
+    };
+
+    json!({
+        "id": format!("event-{index}"),
+        "type": TYPES[fact.event_type],
+        "app_user_id": app_user_id,
+        "aliases": [app_user_id],
+        "transferred_to": [app_user_id],
+        "product_id": product,
+        "entitlement_ids": fact.entitlements.iter().map(|&e| ENTITLEMENTS[e]).collect::<Vec<_>>(),
+        "store": store,
+        "environment": "PRODUCTION",
+        "period_type": "NORMAL",
+        "purchased_at_ms": base - 40 * DAY,
+        "expiration_at_ms": fact.expires_in_days.map(|days| base + days * DAY),
+        "event_timestamp_ms": moment(base, fact.at_offset, index),
+    })
+}
+
+/// A stored entitlement, as the model and the database both describe it.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Stored {
+    user_id: String,
+    entitlement: String,
+    store: Option<String>,
+    product_id: Option<String>,
+    environment: Option<String>,
+    period_type: Option<String>,
+    app_user_id: Option<String>,
+    purchased_at: Option<i64>,
+    expires_at: Option<i64>,
+    active: bool,
+    last_event_type: String,
+    last_event_id: Option<String>,
+    last_event_at: i64,
+}
+
+impl From<&Entitlement> for Stored {
+    fn from(entitlement: &Entitlement) -> Self {
+        Self {
+            user_id: entitlement.user_id.clone(),
+            entitlement: entitlement.entitlement.clone(),
+            store: entitlement.store.clone(),
+            product_id: entitlement.product_id.clone(),
+            environment: entitlement.environment.clone(),
+            period_type: entitlement.period_type.clone(),
+            app_user_id: entitlement.app_user_id.clone(),
+            purchased_at: entitlement.purchased_at.map(Timestamp::as_millisecond),
+            expires_at: entitlement.expires_at.map(Timestamp::as_millisecond),
+            active: entitlement.active,
+            last_event_type: entitlement.last_event_type.clone(),
+            last_event_id: entitlement.last_event_id.clone(),
+            last_event_at: entitlement.last_event_at.as_millisecond(),
+        }
+    }
+}
+
+type Key = (String, String, String, String);
+
+fn key(stored: &Stored) -> Key {
+    (
+        stored.user_id.clone(),
+        stored.store.clone().unwrap_or_default(),
+        stored.product_id.clone().unwrap_or_default(),
+        stored.entitlement.clone(),
+    )
+}
+
+/// What the model expects of one step.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Outcome {
+    Duplicate,
+    Ignored,
+    Processed,
+    Refreshed,
+}
+
+#[derive(Debug, Default)]
+struct Model {
+    rows: BTreeMap<Key, Stored>,
+    processed: BTreeSet<String>,
+}
+
+impl Model {
+    /// Store a row unless the one held is newer. Equal times can't happen: every fact has its own.
+    fn store(&mut self, row: Stored) {
+        match self.rows.get_mut(&key(&row)) {
+            Some(held) if held.last_event_at > row.last_event_at => {}
+            Some(held) => {
+                held.app_user_id = row.app_user_id;
+                held.environment = row.environment;
+                held.period_type = row.period_type;
+                held.purchased_at = row.purchased_at;
+                held.expires_at = row.expires_at;
+                held.active = row.active;
+                held.last_event_type = row.last_event_type;
+                held.last_event_id = row.last_event_id;
+                held.last_event_at = row.last_event_at;
+            }
+            None => {
+                self.rows.insert(key(&row), row);
+            }
+        }
+    }
+
+    fn deliver(&mut self, base: i64, index: usize, fact: &Fact) -> Outcome {
+        let id = format!("event-{index}");
+        if self.processed.contains(&id) {
+            return Outcome::Duplicate;
+        }
+        let Some(user) = fact.user else {
+            return Outcome::Ignored;
+        };
+        self.processed.insert(id.clone());
+
+        let event_type = TYPES[fact.event_type];
+        if matches!(event_type, "TEST" | "TRANSFER") {
+            return Outcome::Processed;
+        }
+
+        let (store, product) = PRODUCTS[fact.product];
+        for &entitlement in &fact.entitlements {
+            self.store(Stored {
+                user_id: USERS[user].to_owned(),
+                entitlement: ENTITLEMENTS[entitlement].to_owned(),
+                store: Some(store.to_owned()),
+                product_id: Some(product.to_owned()),
+                environment: Some("PRODUCTION".to_owned()),
+                period_type: Some("NORMAL".to_owned()),
+                app_user_id: Some(USERS[user].to_owned()),
+                purchased_at: Some(base - 40 * DAY),
+                expires_at: fact.expires_in_days.map(|days| base + days * DAY),
+                active: event_type != "EXPIRATION",
+                last_event_type: event_type.to_owned(),
+                last_event_id: Some(id.clone()),
+                last_event_at: moment(base, fact.at_offset, index),
+            });
+        }
+
+        Outcome::Processed
+    }
+
+    fn refresh(&mut self, base: i64, user: usize, listed: &[(usize, usize, Option<i64>)], at: i64) -> Outcome {
+        let user_id = USERS[user];
+        let mut expected = BTreeSet::new();
+
+        for &(product, entitlement, expires_in_days) in listed {
+            let (store, product) = PRODUCTS[product];
+            let row = Stored {
+                user_id: user_id.to_owned(),
+                entitlement: ENTITLEMENTS[entitlement].to_owned(),
+                store: Some(store.to_owned()),
+                product_id: Some(product.to_owned()),
+                environment: Some("PRODUCTION".to_owned()),
+                period_type: Some("NORMAL".to_owned()),
+                app_user_id: Some(user_id.to_owned()),
+                purchased_at: Some(base - 40 * DAY),
+                expires_at: expires_in_days.map(|days| base + days * DAY),
+                active: true,
+                last_event_type: "SUBSCRIBER_REFRESH".to_owned(),
+                last_event_id: None,
+                last_event_at: at,
+            };
+            expected.insert(key(&row));
+            self.store(row);
+        }
+
+        for (key, row) in &mut self.rows {
+            let still_running = row.expires_at.is_none_or(|expires_at| expires_at > at);
+            if row.user_id == user_id
+                && row.active
+                && !expected.contains(key)
+                && row.last_event_at <= at
+                && still_running
+            {
+                row.active = false;
+                row.last_event_type = "SUBSCRIBER_REFRESH".to_owned();
+                row.last_event_id = None;
+                row.last_event_at = at;
+            }
+        }
+
+        Outcome::Refreshed
+    }
+
+    fn rows_of(&self, user_id: &str) -> Vec<Stored> {
+        let mut rows: Vec<Stored> = self
+            .rows
+            .values()
+            .filter(|row| row.user_id == user_id)
+            .cloned()
+            .collect();
+        rows.sort();
+        rows
+    }
+}
+
+/// The purchases a refresh lists: one per listed fact's product and entitlements, as RevenueCat
+/// would report them.
+fn listed(facts: &[Fact], indexes: &[usize]) -> Vec<(usize, usize, Option<i64>)> {
+    let mut listed: Vec<(usize, usize, Option<i64>)> = Vec::new();
+    for &index in indexes {
+        let fact = &facts[index];
+        for &entitlement in &fact.entitlements {
+            // RevenueCat lists each entitlement once; the newest listed purchase is the one it shows.
+            listed.retain(|&(_, listed_entitlement, _)| listed_entitlement != entitlement);
+            listed.push((fact.product, entitlement, fact.expires_in_days));
+        }
+    }
+    listed
+}
+
+fn subscriber(base: i64, user: usize, listed: &[(usize, usize, Option<i64>)], at: i64) -> Subscriber {
+    Subscriber {
+        app_user_id: Some(USERS[user].to_owned()),
+        original_app_user_id: None,
+        aliases: Vec::new(),
+        entitlements: listed
+            .iter()
+            .map(|&(product, entitlement, expires_in_days)| SubscriberEntitlement {
+                entitlement: ENTITLEMENTS[entitlement].to_owned(),
+                product_id: Some(PRODUCTS[product].1.to_owned()),
+                store: Some(PRODUCTS[product].0.to_owned()),
+                environment: Some("PRODUCTION".to_owned()),
+                period_type: Some("NORMAL".to_owned()),
+                purchased_at_ms: Some(base - 40 * DAY),
+                expires_at_ms: expires_in_days.map(|days| base + days * DAY),
+            })
+            .collect(),
+        request_date_ms: Some(at),
+    }
+}
+
+/// Deliver the event made from one fact.
+pub async fn deliver(service: &RevenueCat, base: i64, facts: &[Fact], index: usize) -> laravel::Result<Handled> {
+    let Value::Object(event) = event_json(base, index, &facts[index]) else {
+        unreachable!()
+    };
+    let event = WebhookEvent::from_event(&event).map_err(|error| laravel::abort_with(500, error.to_string()))?;
+    service.process(&event).await
+}
+
+/// Every stored entitlement of every user, sorted.
+pub async fn snapshot(service: &RevenueCat) -> Vec<Stored> {
+    let mut rows = Vec::new();
+    for user_id in USERS {
+        rows.extend(service.entitlements(user_id).await.unwrap().iter().map(Stored::from));
+    }
+    rows.sort();
+    rows
+}
+
+/// Oracles that hold after any step, whatever the steps were, without asking the model: no two
+/// rows for the same purchase and entitlement, no row for a customer who never logged in,
+/// `has_active` and `active_entitlements` agreeing with the stored rows, and one event row per
+/// event delivered, with exactly the applied ones marked processed.
+async fn check_invariants(service: &RevenueCat, delivered: &BTreeSet<String>, applied: usize) -> Result<(), String> {
+    let rows = snapshot(service).await;
+    let keys: BTreeSet<Key> = rows.iter().map(key).collect();
+    if keys.len() != rows.len() {
+        return Err(format!("two rows share a purchase and entitlement: {rows:#?}"));
+    }
+    if let Some(row) = rows.iter().find(|row| !USERS.contains(&row.user_id.as_str())) {
+        return Err(format!("a row for someone who isn't a user: {row:?}"));
+    }
+
+    let now = laravel::now().timestamp().as_millisecond();
+    for user_id in USERS {
+        let active = service
+            .active_entitlements(user_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        for entitlement in ENTITLEMENTS {
+            let from_rows = rows.iter().any(|row| {
+                row.user_id == user_id
+                    && row.entitlement == entitlement
+                    && row.active
+                    && row.expires_at.is_none_or(|expires_at| expires_at > now)
+            });
+            let from_active = active.iter().any(|row| row.entitlement == entitlement);
+            let has = service
+                .has_active(user_id, entitlement)
+                .await
+                .map_err(|error| error.to_string())?;
+            if from_rows != from_active || from_rows != has {
+                return Err(format!(
+                    "user {user_id} {entitlement}: rows say {from_rows}, active_entitlements {from_active}, has_active {has}"
+                ));
+            }
+        }
+    }
+
+    let events = laravel::db::table("revenuecat_events")
+        .count()
+        .await
+        .map_err(|error| error.to_string())?;
+    let processed = laravel::db::table("revenuecat_events")
+        .filter(laravel::db::col("processed_at").is_not_null())
+        .count()
+        .await
+        .map_err(|error| error.to_string())?;
+    if events != delivered.len() as u64 || processed != applied as u64 {
+        return Err(format!(
+            "{events} event rows ({processed} processed) for {} delivered ({applied} applied)",
+            delivered.len()
+        ));
+    }
+
+    Ok(())
+}
+
+/// Play the steps against the model and the service, and compare after every step: the outcome,
+/// every stored row of both users, and whether each user has each entitlement now.
+pub async fn play(service: &RevenueCat, facts: &[Fact], steps: &[Step]) -> Result<(), String> {
+    let base = now_ms();
+    let mut model = Model::default();
+    let mut delivered = BTreeSet::new();
+
+    for (number, step) in steps.iter().enumerate() {
+        let (expected, actual) = match step {
+            Step::Deliver(index) => {
+                delivered.insert(format!("event-{index}"));
+                let handled = deliver(service, base, facts, *index)
+                    .await
+                    .map_err(|error| format!("step {number}: {error}"))?;
+                let actual = match handled {
+                    Handled::Duplicate { .. } => Outcome::Duplicate,
+                    Handled::Ignored { .. } => Outcome::Ignored,
+                    Handled::Processed { .. } => Outcome::Processed,
+                    other => return Err(format!("step {number}: unexpected {other:?}")),
+                };
+                (model.deliver(base, *index, &facts[*index]), actual)
+            }
+            Step::Refresh {
+                user,
+                listed: indexes,
+                at_offset,
+            } => {
+                let listed = listed(facts, indexes);
+                let at = moment(base, *at_offset, facts.len() + number);
+                service
+                    .apply_subscriber(USERS[*user], USERS[*user], &subscriber(base, *user, &listed, at))
+                    .await
+                    .map_err(|error| format!("step {number}: {error}"))?;
+                (model.refresh(base, *user, &listed, at), Outcome::Refreshed)
+            }
+        };
+
+        if expected != actual {
+            return Err(format!(
+                "step {number} ({step:?}): model {expected:?}, service {actual:?}"
+            ));
+        }
+
+        for user_id in USERS {
+            let stored = service
+                .entitlements(user_id)
+                .await
+                .map_err(|error| format!("step {number}: {error}"))?;
+            let mut rows: Vec<Stored> = stored.iter().map(Stored::from).collect();
+            rows.sort();
+            let expected_rows = model.rows_of(user_id);
+            if rows != expected_rows {
+                return Err(format!(
+                    "step {number} ({step:?}), user {user_id}:\nmodel   {expected_rows:#?}\nservice {rows:#?}"
+                ));
+            }
+
+            for entitlement in ENTITLEMENTS {
+                let modelled = expected_rows.iter().any(|row| {
+                    row.entitlement == entitlement
+                        && row.active
+                        && row.expires_at.is_none_or(|expires_at| expires_at > base)
+                });
+                let has = service
+                    .has_active(user_id, entitlement)
+                    .await
+                    .map_err(|error| format!("step {number}: {error}"))?;
+                if modelled != has {
+                    return Err(format!(
+                        "step {number}: user {user_id} {entitlement}: model {modelled}, service {has}"
+                    ));
+                }
+            }
+        }
+        check_invariants(service, &delivered, model.processed.len())
+            .await
+            .map_err(|error| format!("step {number} ({step:?}): {error}"))?;
+    }
+
+    // Replaying every delivered event changes nothing: applied ones are duplicates, and ones for
+    // customers who never logged in are still ignored.
+    let before = snapshot(service).await;
+    for index in 0..facts.len() {
+        if !delivered.contains(&format!("event-{index}")) {
+            continue;
+        }
+        let handled = deliver(service, base, facts, index)
+            .await
+            .map_err(|error| error.to_string())?;
+        let expected_ignored = facts[index].user.is_none();
+        match handled {
+            Handled::Duplicate { .. } if !expected_ignored => {}
+            Handled::Ignored { .. } if expected_ignored => {}
+            other => return Err(format!("replaying event-{index} gave {other:?}")),
+        }
+    }
+    if snapshot(service).await != before {
+        return Err("replaying the delivered events changed the stored entitlements".to_owned());
+    }
+
+    Ok(())
+}
+
+/// Facts, an order to deliver all of them in, and some repeats, for the order oracle.
+pub fn shuffled_deliveries() -> impl Strategy<Value = (Vec<Fact>, Vec<usize>)> {
+    prop::collection::vec(fact(), 1..12).prop_flat_map(|facts| {
+        let count = facts.len();
+        let order = Just((0..count).collect::<Vec<_>>()).prop_shuffle();
+        let repeats = prop::collection::vec(0..count, 0..6);
+        (Just(facts), (order, repeats)).prop_map(|(facts, (mut order, repeats))| {
+            for (position, repeat) in repeats.into_iter().enumerate() {
+                order.insert((position * 3) % (order.len() + 1), repeat);
+            }
+            (facts, order)
+        })
+    })
+}

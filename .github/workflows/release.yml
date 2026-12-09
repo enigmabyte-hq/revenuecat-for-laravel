@@ -1,0 +1,132 @@
+# Started by hand from the Actions tab, on main ("Run workflow"). It builds the crate file from
+# that commit with no cache of any kind, tests it on all four databases, and creates a DRAFT
+# release vX.Y.Z (X.Y.Z is the version in Cargo.toml) holding:
+#   revenuecat-for-laravel-X.Y.Z.crate, its .sha256, and a build provenance attestation
+#   (check one with `gh attestation verify FILE --repo enigmabyte-hq/revenuecat-for-laravel`).
+#
+# Nothing is public until you open the draft, read it, and press Publish. Publishing creates the
+# tag on the commit that was built. With "Enable release immutability" on (Settings > General >
+# Releases), the tag and the files are locked from then on, which is why the files go in while
+# the release is still a draft.
+#
+# To release: bump the version in Cargo.toml by pull request, run this workflow on main, approve
+# it, then publish the draft. If a run fails after the draft was created, delete the draft before
+# running it again.
+#
+# It does not publish to crates.io. That is publish.yml, a separate step started by hand afterwards.
+#
+# Setup once: Settings > Environments > New environment "release" with yourself as a required
+# reviewer, so every release waits for your approval before this job gets a writable token.
+name: Release
+
+on:
+    workflow_dispatch:
+
+permissions:
+    contents: read
+
+env:
+    RUST_VERSION: '1.100.1' # keep in step with ci.yml
+    CARGO_TERM_COLOR: always
+    CARGO_INCREMENTAL: 0
+
+jobs:
+    build:
+        runs-on: ubuntu-26.04
+        timeout-minutes: 30
+        environment: release
+        permissions:
+            contents: write # create the draft release
+            id-token: write # sign the attestation
+            attestations: write # store the attestation
+        services:
+            postgres:
+                image: postgres:19-trixie@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e
+                env:
+                    POSTGRES_PASSWORD: password
+                    POSTGRES_DB: revenuecat
+                ports: ['5432:5432']
+                options: >-
+                    --health-cmd "pg_isready -U postgres" --health-interval 5s
+                    --health-timeout 5s --health-retries 30
+            mysql:
+                image: mysql:9.7@sha256:b0007ee20ed1ad58819dda860ec0c5959bb649f2bcfaf5f772ba568a7b950afb
+                env:
+                    MYSQL_ROOT_PASSWORD: password
+                    MYSQL_DATABASE: revenuecat
+                ports: ['3306:3306']
+                options: >-
+                    --health-cmd "mysqladmin ping -h 127.0.0.1 -ppassword" --health-interval 5s
+                    --health-timeout 5s --health-retries 30
+            mariadb:
+                image: mariadb:12.3@sha256:627879448e584e4483ca080e2278c504e222324a745185b4e313a4e9a5ae3bba
+                env:
+                    MARIADB_ROOT_PASSWORD: password
+                    MARIADB_DATABASE: revenuecat
+                ports: ['3307:3306']
+                options: >-
+                    --health-cmd "healthcheck.sh --connect --innodb_initialized" --health-interval 5s
+                    --health-timeout 5s --health-retries 30
+        steps:
+            - name: Release only from main
+              run: |
+                  [ "$GITHUB_REF" = "refs/heads/main" ] || { echo "::error::Run this workflow on main, not $GITHUB_REF"; exit 1; }
+
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+
+            - name: Rust toolchain (exact version, via the runner's rustup)
+              run: |
+                  rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy
+                  rustup default "$RUST_VERSION"
+
+            - name: Take the version from Cargo.toml and check it is not released yet
+              env:
+                  GH_TOKEN: ${{ github.token }}
+              run: |
+                  v=$(cargo metadata --locked --no-deps --format-version 1 | sed -n 's/.*"version":"\([^"]*\)".*/\1/p' | head -1)
+                  echo "$v" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "::error::Cargo.toml version $v is not X.Y.Z"; exit 1; }
+                  if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v$v" --silent 2>/dev/null; then
+                      echo "::error::Tag v$v already exists. Bump the version in Cargo.toml first."
+                      exit 1
+                  fi
+                  echo "VERSION=$v" >> "$GITHUB_ENV"
+
+            - run: cargo fmt --check
+            - run: cargo clippy --locked --all-targets -- -D warnings
+            - name: Test on SQLite
+              run: cargo test --locked
+            - name: Test on PostgreSQL
+              run: cargo test --locked
+              env:
+                  DATABASE_URL: postgres://postgres:password@127.0.0.1:5432/revenuecat
+            - name: Test on MySQL
+              run: cargo test --locked
+              env:
+                  DATABASE_URL: mysql://root:password@127.0.0.1:3306/revenuecat
+            - name: Test on MariaDB
+              run: cargo test --locked
+              env:
+                  DATABASE_URL: mariadb://root:password@127.0.0.1:3307/revenuecat
+
+            - name: Package
+              run: |
+                  # The tests above built and exercised this exact source. Cargo's own verify step
+                  # builds without a database driver, which Laravel for Rust packages can't do.
+                  cargo package --locked --no-verify
+                  cd target/package
+                  sha256sum "revenuecat-for-laravel-$VERSION.crate" > "revenuecat-for-laravel-$VERSION.crate.sha256"
+
+            - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+              with:
+                  subject-path: target/package/revenuecat-for-laravel-${{ env.VERSION }}.crate
+
+            - name: Create the draft release with the files attached
+              env:
+                  GH_TOKEN: ${{ github.token }}
+              run: |
+                  gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" \
+                      --draft --target "$GITHUB_SHA" --title "v$VERSION" --generate-notes \
+                      "target/package/revenuecat-for-laravel-$VERSION.crate" \
+                      "target/package/revenuecat-for-laravel-$VERSION.crate.sha256"

@@ -1,0 +1,288 @@
+//! A subscriber as RevenueCat's REST API describes them (`GET /v1/subscribers/{app_user_id}`).
+
+use laravel::time::Timestamp;
+use serde_json::{Map, Value};
+
+use crate::event::{list, millis, text};
+
+/// A subscriber's entitlements, as RevenueCat reports them right now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Subscriber {
+    /// The app user id RevenueCat answered for.
+    pub app_user_id: Option<String>,
+    /// The first app user id this customer had.
+    pub original_app_user_id: Option<String>,
+    /// Every other app user id RevenueCat knows for this customer.
+    pub aliases: Vec<String>,
+    /// Each entitlement the customer has or had.
+    pub entitlements: Vec<SubscriberEntitlement>,
+    /// When RevenueCat produced the answer, in milliseconds since the Unix epoch.
+    pub request_date_ms: Option<i64>,
+}
+
+/// One entitlement in a [`Subscriber`]. Store, environment and period come from the purchase of
+/// the entitlement's product.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubscriberEntitlement {
+    /// The entitlement's identifier.
+    pub entitlement: String,
+    /// The product that grants it.
+    pub product_id: Option<String>,
+    /// `APP_STORE`, `PLAY_STORE`, `STRIPE`, ..., upper case.
+    pub store: Option<String>,
+    /// `PRODUCTION` or `SANDBOX`.
+    pub environment: Option<String>,
+    /// `NORMAL`, `TRIAL`, `INTRO`, ..., upper case.
+    pub period_type: Option<String>,
+    /// When it was purchased, in milliseconds since the Unix epoch.
+    pub purchased_at_ms: Option<i64>,
+    /// When it stops granting access, if it ever does.
+    pub expires_at_ms: Option<i64>,
+}
+
+impl Subscriber {
+    /// Read a `GET /v1/subscribers/{app_user_id}` response. Returns `None` when it has no
+    /// `subscriber` object.
+    #[must_use]
+    pub fn from_response(response: &Value) -> Option<Self> {
+        let subscriber = response.get("subscriber")?.as_object()?;
+        let subscriptions = subscriber.get("subscriptions").and_then(Value::as_object);
+        let non_subscriptions = subscriber.get("non_subscriptions").and_then(Value::as_object);
+
+        let entitlements = subscriber
+            .get("entitlements")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .filter_map(|(identifier, entitlement)| {
+                let entitlement = entitlement.as_object()?;
+                let identifier = text(Some(&Value::from(identifier.as_str())))?;
+                let product = text(entitlement.get("product_identifier"));
+                let purchase = product
+                    .as_deref()
+                    .and_then(|product| purchase(subscriptions, non_subscriptions, product));
+                let field = |key: &str| purchase.and_then(|purchase| purchase.get(key));
+                let upper = |key: &str| text(field(key)).map(|value| value.to_uppercase());
+                // Google Play subscriptions have base plans. Webhooks name the product
+                // `subscription:base_plan`, while this API splits the two, so join them to land
+                // on the same entitlement row. The App Store also fills in a plan for some
+                // products, but its webhooks name the product alone.
+                let plan = text(entitlement.get("product_plan_identifier"));
+                let product_id = match (product, plan) {
+                    (Some(product), Some(plan))
+                        if upper("store").as_deref() == Some("PLAY_STORE") && !product.contains(':') =>
+                    {
+                        Some(format!("{product}:{plan}"))
+                    }
+                    (product, _) => product,
+                };
+                // During a billing grace period the entitlement keeps access past its expiry.
+                let expires_at_ms = date(entitlement.get("expires_date"))
+                    .map(|expires| expires.max(date(entitlement.get("grace_period_expires_date")).unwrap_or(expires)));
+
+                Some(SubscriberEntitlement {
+                    entitlement: identifier,
+                    store: upper("store"),
+                    environment: upper("environment").or_else(|| {
+                        field("is_sandbox")
+                            .and_then(Value::as_bool)
+                            .map(|sandbox| if sandbox { "SANDBOX" } else { "PRODUCTION" }.to_owned())
+                    }),
+                    period_type: upper("period_type"),
+                    purchased_at_ms: date(entitlement.get("purchase_date")),
+                    expires_at_ms,
+                    product_id,
+                })
+            })
+            .collect();
+
+        Some(Self {
+            app_user_id: text(subscriber.get("app_user_id")).or_else(|| text(response.get("app_user_id"))),
+            original_app_user_id: text(subscriber.get("original_app_user_id")),
+            aliases: list(subscriber.get("aliases")),
+            entitlements,
+            request_date_ms: millis(response.get("request_date_ms")).or_else(|| date(response.get("request_date"))),
+        })
+    }
+
+    /// Every app user id this subscriber is known by, each once.
+    #[must_use]
+    pub fn app_user_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = Vec::new();
+        for id in self
+            .app_user_id
+            .iter()
+            .chain(&self.original_app_user_id)
+            .chain(&self.aliases)
+        {
+            if !ids.contains(id) {
+                ids.push(id.clone());
+            }
+        }
+
+        ids
+    }
+}
+
+/// The purchase of a product: its subscription, or else its newest one-time purchase.
+fn purchase<'a>(
+    subscriptions: Option<&'a Map<String, Value>>,
+    non_subscriptions: Option<&'a Map<String, Value>>,
+    product: &str,
+) -> Option<&'a Map<String, Value>> {
+    if let Some(subscription) = subscriptions
+        .and_then(|all| all.get(product))
+        .and_then(Value::as_object)
+    {
+        return Some(subscription);
+    }
+
+    non_subscriptions?
+        .get(product)?
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_object)
+        .max_by_key(|purchase| date(purchase.get("purchase_date")).unwrap_or(i64::MIN))
+}
+
+/// An RFC 3339 date, or a number of milliseconds.
+fn date(value: Option<&Value>) -> Option<i64> {
+    if let Some(millis) = millis(value) {
+        return Some(millis);
+    }
+
+    let timestamp: Timestamp = value?.as_str()?.trim().parse().ok()?;
+
+    Some(timestamp.as_millisecond())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn reads_entitlements_with_their_purchases() {
+        let subscriber = Subscriber::from_response(&json!({
+            "request_date_ms": 1_765_000_000_000_i64,
+            "subscriber": {
+                "original_app_user_id": "$RCAnonymousID:1",
+                "aliases": ["42"],
+                "entitlements": {
+                    "pro": {
+                        "product_identifier": "pro_monthly",
+                        "purchase_date": "2026-12-01T00:00:00Z",
+                        "expires_date": "2027-01-01T00:00:00Z",
+                    },
+                    "lifetime": {
+                        "product_identifier": "lifetime",
+                        "purchase_date": "2026-01-01T00:00:00Z",
+                        "expires_date": null,
+                    },
+                },
+                "subscriptions": {
+                    "pro_monthly": { "store": "app_store", "is_sandbox": true, "period_type": "normal" },
+                },
+                "non_subscriptions": {
+                    "lifetime": [
+                        { "store": "play_store", "purchase_date": "2025-01-01T00:00:00Z", "is_sandbox": true },
+                        { "store": "stripe", "purchase_date": "2026-01-01T00:00:00Z", "is_sandbox": false },
+                    ],
+                },
+            },
+        }))
+        .unwrap();
+
+        assert_eq!(subscriber.request_date_ms, Some(1_765_000_000_000));
+        assert_eq!(subscriber.app_user_ids(), ["$RCAnonymousID:1", "42"]);
+
+        let pro = subscriber.entitlements.iter().find(|e| e.entitlement == "pro").unwrap();
+        assert_eq!(pro.store.as_deref(), Some("APP_STORE"));
+        assert_eq!(pro.environment.as_deref(), Some("SANDBOX"));
+        assert_eq!(pro.period_type.as_deref(), Some("NORMAL"));
+        assert_eq!(pro.expires_at_ms, Some(1_798_761_600_000));
+
+        let lifetime = subscriber
+            .entitlements
+            .iter()
+            .find(|e| e.entitlement == "lifetime")
+            .unwrap();
+        assert_eq!(lifetime.store.as_deref(), Some("STRIPE"));
+        assert_eq!(lifetime.environment.as_deref(), Some("PRODUCTION"));
+        assert_eq!(lifetime.expires_at_ms, None);
+    }
+
+    #[test]
+    fn a_play_store_base_plan_is_named_as_webhooks_name_it() {
+        let subscriber = Subscriber::from_response(&json!({
+            "request_date_ms": 1_765_000_000_000_i64,
+            "subscriber": {
+                "original_app_user_id": "",
+                "entitlements": {
+                    "pro": {
+                        "product_identifier": "pro_sub",
+                        "product_plan_identifier": "yearly",
+                        "purchase_date": "2026-12-01T00:00:00.250000Z",
+                        "expires_date": "2027-12-01T00:00:00.250000Z",
+                    },
+                },
+                "subscriptions": {
+                    "pro_sub": { "store": "play_store", "is_sandbox": false, "product_plan_identifier": "yearly" },
+                },
+            },
+        }))
+        .unwrap();
+
+        let pro = &subscriber.entitlements[0];
+        assert_eq!(pro.product_id.as_deref(), Some("pro_sub:yearly"));
+        assert_eq!(pro.store.as_deref(), Some("PLAY_STORE"));
+        assert_eq!(pro.expires_at_ms, Some(1_827_619_200_250));
+        assert_eq!(subscriber.app_user_ids(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn an_app_store_plan_is_not_part_of_the_product_name() {
+        let subscriber = Subscriber::from_response(&json!({
+            "subscriber": {
+                "entitlements": {
+                    "pro": {
+                        "product_identifier": "pro_annual",
+                        "product_plan_identifier": "monthly",
+                        "expires_date": "2027-12-01T00:00:00Z",
+                    },
+                },
+                "subscriptions": { "pro_annual": { "store": "app_store", "product_plan_identifier": "monthly" } },
+            },
+        }))
+        .unwrap();
+
+        assert_eq!(subscriber.entitlements[0].product_id.as_deref(), Some("pro_annual"));
+    }
+
+    #[test]
+    fn a_grace_period_keeps_access_past_the_expiry() {
+        let subscriber = Subscriber::from_response(&json!({
+            "subscriber": {
+                "entitlements": {
+                    "pro": {
+                        "product_identifier": "pro_monthly",
+                        "expires_date": "2019-08-14T21:07:40Z",
+                        "grace_period_expires_date": "2019-08-30T21:07:40Z",
+                    },
+                    "lifetime": { "product_identifier": "onetime", "expires_date": null, "grace_period_expires_date": null },
+                },
+            },
+        }))
+        .unwrap();
+
+        let find = |name: &str| subscriber.entitlements.iter().find(|e| e.entitlement == name).unwrap();
+        assert_eq!(find("pro").expires_at_ms, Some(1_567_199_260_000));
+        assert_eq!(find("lifetime").expires_at_ms, None);
+    }
+
+    #[test]
+    fn refuses_a_response_without_a_subscriber() {
+        assert_eq!(Subscriber::from_response(&json!({ "message": "nope" })), None);
+    }
+}
