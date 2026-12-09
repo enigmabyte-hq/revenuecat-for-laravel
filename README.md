@@ -69,6 +69,10 @@ Your user ids are `UserId` and RevenueCat's are `AppUserId`, so one can't be pas
 
 Your app chooses its app user id. RevenueCat [recommends](https://www.revenuecat.com/docs/customers/identifying-customers) random ids, such as UUIDs, rather than sequential ones.
 
+### Purchases before sign-up
+
+A purchase made before your app calls RevenueCat's `logIn` belongs to an anonymous app user id, so its events are recorded but not applied. A later subscription event names your user id and applies, but a one-time purchase gets no later event. RevenueCat's webhook guide suggests [calling `GET /subscribers` to sync a customer](https://www.revenuecat.com/docs/integrations/webhooks#syncing-subscription-status), which is what `refresh` does. Adapting that pattern, you can have your app call your backend after `logIn` finishes and refresh the user there. This is our suggestion, not RevenueCat's official guidance; see RevenueCat's docs on [identifying customers](https://www.revenuecat.com/docs/customers/identifying-customers) and its API for details such as rate limits.
+
 ## Reading entitlements
 
 Declare the entitlements you set up in RevenueCat, so a misspelt one doesn't compile:
