@@ -2,6 +2,9 @@
 
 Not affiliated with or endorsed by RevenueCat, Inc.
 
+> [!WARNING]
+> **Early beta.** This crate is in early beta. It may have issues, and releases may make breaking changes.
+
 [RevenueCat](https://www.revenuecat.com) webhooks and entitlements for [Laravel for Rust](https://laravel.com/rust). Your mobile apps stay native and sell through the App Store and Google Play. Your Rust backend finds out what each user has paid for and unlocks it.
 
 > [!NOTE]
