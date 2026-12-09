@@ -229,12 +229,17 @@ async fn an_event_naming_no_entitlement_uses_the_default() {
         .create();
 
     app.scope(async || {
-        let mut event = purchase("e1", "INITIAL_PURCHASE", "42", now_ms(), None);
+        let now = now_ms();
+        let mut event = purchase("e1", "INITIAL_PURCHASE", "42", now, Some(now + 30 * DAY));
         event["entitlement_ids"] = Value::Null;
+        let mut consumable = purchase("e2", "NON_RENEWING_PURCHASE", "43", now, None);
+        consumable["entitlement_ids"] = Value::Null;
 
         deliver(&app, &event).await.assert_ok();
+        deliver(&app, &consumable).await.assert_ok();
 
         assert!(has_pro(&app, "42").await);
+        assert!(!has_pro(&app, "43").await);
     })
     .await;
 }
@@ -605,4 +610,249 @@ async fn a_refresh_leaves_alone_what_has_already_ended(app: Application) {
 
     let types: Vec<&str> = entitlements.iter().map(|e| e.last_event_type.as_str()).collect();
     assert_eq!(types, ["EXPIRATION", "RENEWAL"]);
+}
+
+fn lifetime(id: &str, event_type: &str, user: &str, at: i64) -> Value {
+    let mut event = purchase(id, event_type, user, at, None);
+    event["product_id"] = json!("pro_lifetime");
+    event
+}
+
+#[laravel::test(app = create)]
+async fn a_refunded_lifetime_purchase_loses_access_until_the_refund_is_reversed(app: Application) {
+    let now = now_ms();
+    deliver(&app, &lifetime("e1", "NON_RENEWING_PURCHASE", "42", now - 2 * DAY)).await;
+    assert!(has_pro(&app, "42").await);
+
+    let mut refund = lifetime("e2", "CANCELLATION", "42", now - DAY);
+    refund["cancel_reason"] = json!("CUSTOMER_SUPPORT");
+    deliver(&app, &refund).await.assert_json_path("status", "processed");
+    assert!(!has_pro(&app, "42").await);
+
+    deliver(&app, &lifetime("e3", "REFUND_REVERSED", "42", now)).await;
+    assert!(has_pro(&app, "42").await);
+}
+
+fn production_only() -> Application {
+    configure()
+        .with_envs([("REVENUECAT_ENVIRONMENTS", "PRODUCTION")])
+        .with_services(|app| {
+            app.singleton_as(|_| async { Ok(Arc::new(Prefixed) as Arc<dyn Users>) });
+        })
+        .create()
+}
+
+#[laravel::test(app = production_only)]
+async fn sandbox_purchases_grant_nothing_unless_accepted(app: Application) {
+    let now = now_ms();
+    let mut sandbox = purchase("e1", "INITIAL_PURCHASE", "app-4", now, Some(now + 30 * DAY));
+    sandbox["environment"] = json!("SANDBOX");
+
+    deliver(&app, &sandbox)
+        .await
+        .assert_ok()
+        .assert_json_path("status", "other_environment");
+
+    assert!(!has_pro(&app, "4").await);
+    assert_eq!(count("revenuecat_entitlements").await, 0);
+    assert_eq!(
+        app.resolve::<RevenueCat>()
+            .await
+            .replay()
+            .await
+            .unwrap()
+            .other_environment,
+        1
+    );
+}
+
+#[laravel::test]
+async fn sandbox_purchases_grant_access_outside_production() {
+    let app = create();
+
+    app.scope(async || {
+        let now = now_ms();
+        let mut sandbox = purchase("e1", "INITIAL_PURCHASE", "42", now, Some(now + 30 * DAY));
+        sandbox["environment"] = json!("SANDBOX");
+
+        deliver(&app, &sandbox).await.assert_json_path("status", "processed");
+
+        assert!(has_pro(&app, "42").await);
+    })
+    .await;
+}
+
+#[laravel::test(app = production_only)]
+async fn a_sandbox_row_stored_earlier_grants_nothing(app: Application) {
+    let now = now_ms();
+    deliver(
+        &app,
+        &purchase("e1", "INITIAL_PURCHASE", "app-4", now, Some(now + 30 * DAY)),
+    )
+    .await;
+    db::table("revenuecat_entitlements")
+        .update(db::values! { environment: "SANDBOX" })
+        .await
+        .unwrap();
+
+    assert!(!has_pro(&app, "4").await);
+}
+
+#[laravel::test(app = production_only)]
+async fn a_refresh_ignores_sandbox_purchases(app: Application) {
+    let now = now_ms();
+    let mut response = subscriber_response(
+        now,
+        &json!({ "pro": { "product_identifier": "pro_monthly", "expires_date": "2999-01-01T00:00:00Z" } }),
+    );
+    response["subscriber"]["subscriptions"] = json!({ "pro_monthly": { "is_sandbox": true, "store": "app_store" } });
+    let _http = client::fake().with("api.revenuecat.com/*", response);
+
+    let entitlements = app.resolve::<RevenueCat>().await.refresh(&user("7")).await.unwrap();
+
+    assert_eq!(entitlements, []);
+}
+
+#[laravel::test(app = create)]
+async fn a_transfer_ends_access_for_the_user_it_moved_purchases_from(app: Application) {
+    let now = now_ms();
+    deliver(&app, &lifetime("e1", "NON_RENEWING_PURCHASE", "42", now - DAY)).await;
+    let mut other = lifetime("e2", "NON_RENEWING_PURCHASE", "42", now - DAY);
+    other["app_user_id"] = json!("$RCAnonymousID:web");
+    other["aliases"] = json!(["$RCAnonymousID:web", "42"]);
+    other["product_id"] = json!("pro_web");
+    deliver(&app, &other).await;
+
+    let transfer = json!({
+        "id": "e3",
+        "type": "TRANSFER",
+        "transferred_from": ["42", "$RCAnonymousID:abc"],
+        "transferred_to": ["43"],
+        "event_timestamp_ms": now,
+    });
+    deliver(&app, &transfer).await.assert_json_path("status", "processed");
+
+    let stored = app
+        .resolve::<RevenueCat>()
+        .await
+        .entitlements(&user("42"))
+        .await
+        .unwrap();
+    let pro_lifetime = stored
+        .iter()
+        .find(|e| e.product_id.as_deref() == Some("pro_lifetime"))
+        .unwrap();
+    assert!(!pro_lifetime.is_active());
+    assert_eq!(pro_lifetime.last_event_type, "TRANSFER");
+    // Bought under another app user id, which the transfer doesn't name.
+    assert!(has_pro(&app, "42").await);
+}
+
+#[laravel::test(app = create)]
+async fn a_transfer_between_ids_of_the_same_user_ends_nothing(app: Application) {
+    let now = now_ms();
+    deliver(&app, &lifetime("e1", "NON_RENEWING_PURCHASE", "42", now - DAY)).await;
+
+    let transfer = json!({
+        "id": "e2",
+        "type": "TRANSFER",
+        "transferred_from": ["42"],
+        "transferred_to": ["42"],
+        "event_timestamp_ms": now,
+    });
+    deliver(&app, &transfer).await;
+
+    assert!(has_pro(&app, "42").await);
+}
+
+#[laravel::test(app = create)]
+async fn an_expiration_ends_an_unconfirmed_temporary_grant(app: Application) {
+    let now = now_ms();
+    let grant = json!({
+        "id": "e1",
+        "type": "TEMPORARY_ENTITLEMENT_GRANT",
+        "app_user_id": "42",
+        "entitlement_ids": ["pro"],
+        "store": "APP_STORE",
+        "event_timestamp_ms": now - 1_000,
+    });
+    deliver(&app, &grant).await;
+    assert!(has_pro(&app, "42").await);
+
+    deliver(&app, &purchase("e2", "EXPIRATION", "42", now, Some(now))).await;
+
+    assert!(!has_pro(&app, "42").await);
+}
+
+#[laravel::test(app = create)]
+async fn an_ending_event_wins_a_tie(app: Application) {
+    let now = now_ms();
+    deliver(&app, &purchase("e1", "EXPIRATION", "42", now, Some(now + 30 * DAY))).await;
+    deliver(&app, &purchase("e2", "RENEWAL", "42", now, Some(now + 30 * DAY))).await;
+
+    assert!(!has_pro(&app, "42").await);
+}
+
+#[laravel::test(app = create)]
+async fn a_replayed_event_without_a_time_counts_from_its_first_delivery(app: Application) {
+    use sha2::{Digest, Sha256};
+
+    let now = now_ms();
+    let mut late = purchase("e1", "EXPIRATION", "42", now, Some(now + 30 * DAY));
+    late.as_object_mut().unwrap().remove("event_timestamp_ms");
+    let key = Sha256::digest(b"e1")
+        .iter()
+        .fold(String::new(), |key, byte| key + &format!("{byte:02x}"));
+    db::table("revenuecat_events")
+        .insert(db::values! {
+            event_key: key.as_str(),
+            event_id: "e1",
+            type: "EXPIRATION",
+            payload: body(&late).as_str(),
+            received_at: now - 2 * DAY,
+        })
+        .await
+        .unwrap();
+    let events = event::fake();
+
+    deliver(&app, &purchase("e2", "RENEWAL", "42", now - DAY, Some(now + 30 * DAY))).await;
+    let replayed = app.resolve::<RevenueCat>().await.replay().await.unwrap();
+
+    assert_eq!(replayed.processed, 1);
+    assert!(has_pro(&app, "42").await);
+    events.assert_dispatched_where::<WebhookProcessed>(|event| event.event.id == "e1" && event.replayed);
+    events.assert_dispatched_where::<WebhookProcessed>(|event| event.event.id == "e2" && !event.replayed);
+}
+
+#[laravel::test]
+async fn a_short_webhook_authorization_stops_the_application_from_booting() {
+    let error = configure()
+        .with_envs([("REVENUECAT_WEBHOOK_AUTHORIZATION", "Bearer s3cret")])
+        .create()
+        .boot()
+        .await
+        .expect_err("booting should fail")
+        .to_string();
+
+    assert!(error.contains("at least 32 characters"), "{error}");
+}
+
+#[laravel::test(app = create)]
+async fn pruning_deletes_only_events_applied_long_ago(app: Application) {
+    let now = now_ms();
+    deliver(&app, &purchase("old", "INITIAL_PURCHASE", "42", now - 100 * DAY, None)).await;
+    deliver(&app, &purchase("new", "RENEWAL", "42", now, None)).await;
+    deliver(&app, &purchase("unapplied", "RENEWAL", "$RCAnonymousID:x", now, None)).await;
+    db::table("revenuecat_events")
+        .filter(db::col("event_id").eq("old"))
+        .update(db::values! { processed_at: now - 91 * DAY })
+        .await
+        .unwrap();
+
+    app.command("revenuecat:prune")
+        .await
+        .assert_successful()
+        .assert_error_output_contains("Deleted 1 webhook events applied more than 90 days ago.");
+
+    assert_eq!(count("revenuecat_events").await, 2);
 }

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use laravel::config::{Config, Env};
 use laravel::console::{Console, command};
-use laravel::container::{Inject, Registrar};
+use laravel::container::{Container, Inject, Registrar};
 use laravel::foundation::ServiceProvider;
 use laravel::prelude::*;
 
@@ -17,7 +17,10 @@ laravel::db::migrations!(fn migrations = "database/migrations");
 
 /// Registers the package: its settings, the [`RevenueCat`] service, the default [`Users`]
 /// binding, the `revenuecat_events` and `revenuecat_entitlements` migrations, the webhook route,
-/// and the `revenuecat:refresh` and `revenuecat:replay` commands.
+/// and the `revenuecat:refresh`, `revenuecat:replay` and `revenuecat:prune` commands.
+///
+/// Booting fails when `REVENUECAT_WEBHOOK_AUTHORIZATION` is set but shorter than
+/// [`RevenueCatConfig::MIN_WEBHOOK_AUTHORIZATION`].
 ///
 /// To map app user ids to your users your own way, bind your [`Users`] in `with_services`,
 /// which runs after the package's providers:
@@ -32,6 +35,12 @@ pub struct RevenueCatServiceProvider;
 impl ServiceProvider for RevenueCatServiceProvider {
     fn config(&self, config: &mut Config, env: &Env) {
         config.discover(env!("CARGO_CRATE_NAME"), env);
+
+        let production = config.app.env.is_production();
+        let section = config.section_mut::<RevenueCatConfig>();
+        if section.environments.is_none() {
+            section.environments = Some(RevenueCatConfig::default_environments(production).to_owned());
+        }
     }
 
     fn register(&self, app: &mut Registrar) {
@@ -51,6 +60,24 @@ impl ServiceProvider for RevenueCatServiceProvider {
             app.routing().api(move |route| {
                 route.post(&path, webhook);
             });
+        }
+    }
+
+    fn boot(&self, app: &Container) -> impl Future<Output = laravel::Result<()>> + Send {
+        let weak = app.config().section::<RevenueCatConfig>().weak_webhook_authorization();
+
+        async move {
+            if weak {
+                return Err(laravel::abort_with(
+                    500,
+                    format!(
+                        "revenuecat-for-laravel: REVENUECAT_WEBHOOK_AUTHORIZATION must be at least {} characters. Generate one with `openssl rand -hex 32`.",
+                        RevenueCatConfig::MIN_WEBHOOK_AUTHORIZATION
+                    ),
+                ));
+            }
+
+            Ok(())
         }
     }
 }
@@ -97,8 +124,27 @@ pub async fn replay(console: &mut Console, revenuecat: Inject<RevenueCat>) -> la
     let replayed = revenuecat.replay().await?;
 
     console.info(format!(
-        "Applied {} events. Still unapplied: {} for unknown customers, {} in an unsupported format, {} unreadable.",
-        replayed.processed, replayed.ignored, replayed.unsupported, replayed.unreadable
+        "Applied {} events. Still unapplied: {} for unknown customers, {} from other environments, {} in an unsupported format, {} unreadable.",
+        replayed.processed, replayed.ignored, replayed.other_environment, replayed.unsupported, replayed.unreadable
+    ));
+
+    Ok(())
+}
+
+/// Delete recorded webhook events applied more than `--days` days ago. Events not applied yet are
+/// kept for `revenuecat:replay`.
+#[command("revenuecat:prune")]
+pub async fn prune(
+    console: &mut Console,
+    revenuecat: Inject<RevenueCat>,
+    /// Keep events applied within this many days.
+    #[arg(long, default_value_t = 90)]
+    days: u32,
+) -> laravel::Result<()> {
+    let deleted = revenuecat.prune(days).await?;
+
+    console.info(format!(
+        "Deleted {deleted} webhook events applied more than {days} days ago."
     ));
 
     Ok(())

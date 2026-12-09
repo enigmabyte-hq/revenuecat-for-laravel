@@ -1,5 +1,7 @@
 //! Webhook events, read from the JSON RevenueCat sends.
 
+use std::fmt;
+
 use serde::Serialize;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -27,7 +29,8 @@ pub const ENTITLEMENT_EVENTS: [&str; 12] = [
 /// Event types that end access at once, whatever the expiry date says. Every other entitlement
 /// event leaves access on until the expiry date: a cancelled subscription runs to the end of the
 /// period it was paid for, and a `SUBSCRIPTION_PAUSED` subscription pauses at the end of its
-/// period, when RevenueCat sends an `EXPIRATION`.
+/// period, when RevenueCat sends an `EXPIRATION`. A `CANCELLATION` without an expiry also ends
+/// access at once: it is the refund of a purchase that never expires.
 pub const ENDING_EVENTS: [&str; 1] = ["EXPIRATION"];
 
 /// How long a `TEMPORARY_ENTITLEMENT_GRANT` lasts at most. RevenueCat sends it with no expiry
@@ -50,7 +53,10 @@ pub enum InvalidPayload {
 
 /// One webhook event. Text fields are trimmed, and blank ones are `None`. Times are milliseconds
 /// since the Unix epoch, as RevenueCat sends them.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+///
+/// Its `Debug` output leaves out [`raw`](Self::raw), whose subscriber attributes can hold email
+/// addresses, phone numbers and device ids.
+#[derive(Clone, PartialEq, Eq, Serialize)]
 pub struct WebhookEvent {
     /// RevenueCat's event id. An event without one gets a SHA-256 of its JSON instead, so a
     /// repeated delivery still has the same id.
@@ -194,37 +200,53 @@ impl WebhookEvent {
         ENTITLEMENT_EVENTS.contains(&self.event_type.as_str())
     }
 
-    /// Whether this event ends access at once.
+    /// Whether this event ends access at once: an `EXPIRATION`, or a `CANCELLATION` of a purchase
+    /// that never expires, which RevenueCat sends when such a purchase is refunded.
     #[must_use]
     pub fn ends_access(&self) -> bool {
         ENDING_EVENTS.contains(&self.event_type.as_str())
+            || (self.event_type == "CANCELLATION" && self.expiration_at_ms.is_none())
     }
 
     /// When the access this event grants ends, if it ever does: the expiry, or the end of a later
     /// billing grace period, and no later than a day after a `TEMPORARY_ENTITLEMENT_GRANT`.
     #[must_use]
     pub fn expires_at_ms(&self) -> Option<i64> {
+        self.expires_at_ms_given(self.event_timestamp_ms)
+    }
+
+    /// [`expires_at_ms`](Self::expires_at_ms), counting a temporary grant from `at` when the event
+    /// has no time of its own.
+    pub(crate) fn expires_at_ms_given(&self, at: Option<i64>) -> Option<i64> {
         let expires = self
             .expiration_at_ms
             .map(|expires| expires.max(self.grace_period_expiration_at_ms.unwrap_or(expires)));
         if self.event_type != "TEMPORARY_ENTITLEMENT_GRANT" {
             return expires;
         }
-        match (expires, self.event_timestamp_ms.map(|at| at + TEMPORARY_GRANT_MS)) {
+        match (
+            expires,
+            self.event_timestamp_ms.or(at).map(|at| at + TEMPORARY_GRANT_MS),
+        ) {
             (Some(expires), Some(limit)) => Some(expires.min(limit)),
             (expires, limit) => expires.or(limit),
         }
     }
 
-    /// The entitlements this event changes: the ones it names, or else `default`, or none for an
-    /// event type that changes no entitlement.
+    /// The entitlements this event changes: the ones it names, or none for an event type that
+    /// changes no entitlement. An event that names none gets `default` when the access it grants
+    /// expires or ends, and nothing otherwise.
     #[must_use]
     pub fn entitlements(&self, default: Option<&str>) -> Vec<String> {
         if !self.changes_entitlements() {
             return Vec::new();
         }
         if self.entitlement_ids.is_empty() {
-            return default.map(str::to_owned).into_iter().collect();
+            return default
+                .filter(|_| self.ends_access() || self.expires_at_ms().is_some())
+                .map(str::to_owned)
+                .into_iter()
+                .collect();
         }
 
         let mut entitlements: Vec<String> = Vec::new();
@@ -235,6 +257,30 @@ impl WebhookEvent {
         }
 
         entitlements
+    }
+}
+
+impl fmt::Debug for WebhookEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebhookEvent")
+            .field("id", &self.id)
+            .field("event_type", &self.event_type)
+            .field("app_user_id", &self.app_user_id)
+            .field("original_app_user_id", &self.original_app_user_id)
+            .field("aliases", &self.aliases)
+            .field("transferred_from", &self.transferred_from)
+            .field("transferred_to", &self.transferred_to)
+            .field("product_id", &self.product_id)
+            .field("entitlement_ids", &self.entitlement_ids)
+            .field("store", &self.store)
+            .field("environment", &self.environment)
+            .field("period_type", &self.period_type)
+            .field("purchased_at_ms", &self.purchased_at_ms)
+            .field("expiration_at_ms", &self.expiration_at_ms)
+            .field("grace_period_expiration_at_ms", &self.grace_period_expiration_at_ms)
+            .field("event_timestamp_ms", &self.event_timestamp_ms)
+            .field("api_version", &self.api_version)
+            .finish_non_exhaustive()
     }
 }
 
@@ -336,6 +382,33 @@ mod tests {
     }
 
     #[test]
+    fn a_refund_of_a_purchase_that_never_expires_ends_access() {
+        assert!(event(json!({ "type": "CANCELLATION" })).ends_access());
+        assert!(!event(json!({ "type": "CANCELLATION", "expiration_at_ms": 1_601_336_705_000_i64 })).ends_access());
+        assert!(!event(json!({ "type": "REFUND_REVERSED" })).ends_access());
+    }
+
+    #[test]
+    fn a_temporary_grant_without_a_time_counts_from_when_it_arrived() {
+        let grant = event(json!({ "type": "TEMPORARY_ENTITLEMENT_GRANT" }));
+        assert_eq!(grant.expires_at_ms(), None);
+        assert_eq!(grant.expires_at_ms_given(Some(1_000)), Some(1_000 + TEMPORARY_GRANT_MS));
+    }
+
+    #[test]
+    fn debug_output_leaves_out_the_subscriber_attributes() {
+        let event = event(json!({
+            "type": "RENEWAL",
+            "subscriber_attributes": { "$email": { "value": "someone@example.com" } },
+        }));
+        let output = format!("{event:?}");
+
+        assert!(output.starts_with("WebhookEvent { id: "));
+        assert!(output.contains(r#"event_type: "RENEWAL""#));
+        assert!(!output.contains("someone@example.com"));
+    }
+
+    #[test]
     fn a_billing_grace_period_extends_access() {
         let issue = event(json!({
             "type": "BILLING_ISSUE",
@@ -399,11 +472,24 @@ mod tests {
     #[test]
     fn falls_back_to_the_single_entitlement_and_then_the_default() {
         let single = event(json!({ "type": "INITIAL_PURCHASE", "entitlement_id": "pro" }));
-        let none = event(json!({ "type": "INITIAL_PURCHASE" }));
+        let none = event(json!({ "type": "INITIAL_PURCHASE", "expiration_at_ms": 1_767_600_000_000_i64 }));
 
         assert_eq!(single.entitlements(Some("basic")), ["pro"]);
         assert_eq!(none.entitlements(Some("basic")), ["basic"]);
         assert_eq!(none.entitlements(None), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_default_goes_only_to_events_that_expire_or_end() {
+        let consumable = event(json!({ "type": "NON_RENEWING_PURCHASE" }));
+        let grant = event(json!({ "type": "TEMPORARY_ENTITLEMENT_GRANT", "event_timestamp_ms": 1_000 }));
+        let expiration = event(json!({ "type": "EXPIRATION" }));
+        let refund = event(json!({ "type": "CANCELLATION" }));
+
+        assert_eq!(consumable.entitlements(Some("basic")), Vec::<String>::new());
+        assert_eq!(grant.entitlements(Some("basic")), ["basic"]);
+        assert_eq!(expiration.entitlements(Some("basic")), ["basic"]);
+        assert_eq!(refund.entitlements(Some("basic")), ["basic"]);
     }
 
     #[test]

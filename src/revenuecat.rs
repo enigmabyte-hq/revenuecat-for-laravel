@@ -108,6 +108,15 @@ pub enum Handled {
         /// RevenueCat's event id.
         event_id: String,
     },
+    /// The event comes from a store environment that `REVENUECAT_ENVIRONMENTS` doesn't list, such
+    /// as a sandbox purchase on a production server. The event is recorded, left unapplied for
+    /// `revenuecat:replay`, and answered with 200.
+    OtherEnvironment {
+        /// RevenueCat's event id.
+        event_id: String,
+        /// The event's environment.
+        environment: Option<String>,
+    },
     /// The event was applied. Answered with 200.
     Processed {
         /// RevenueCat's event id.
@@ -127,7 +136,11 @@ impl Handled {
         match self {
             Self::Unauthorized => 401,
             Self::Invalid(_) => 400,
-            Self::Duplicate { .. } | Self::Unsupported { .. } | Self::Ignored { .. } | Self::Processed { .. } => 200,
+            Self::Duplicate { .. }
+            | Self::Unsupported { .. }
+            | Self::Ignored { .. }
+            | Self::OtherEnvironment { .. }
+            | Self::Processed { .. } => 200,
         }
     }
 
@@ -140,21 +153,30 @@ impl Handled {
             Self::Duplicate { .. } => "duplicate",
             Self::Unsupported { .. } => "unsupported",
             Self::Ignored { .. } => "ignored",
+            Self::OtherEnvironment { .. } => "other_environment",
             Self::Processed { .. } => "processed",
         }
     }
 }
 
 /// Dispatched once for each webhook event applied, after its transaction commits. Listen for it
-/// to send a receipt, unlock something, or refresh both users after a `TRANSFER`.
+/// to send a receipt or unlock something.
+///
+/// The event is marked applied before your listeners run, so RevenueCat's retry of a delivery
+/// whose listener failed is a duplicate and runs no listener again. Push work that can fail onto
+/// your queue as a job, which retries it.
 #[derive(Clone, Debug, Event)]
 pub struct WebhookProcessed {
     /// The event.
     pub event: WebhookEvent,
     /// Your user id.
     pub user_id: UserId,
-    /// The entitlements the event touched, as stored afterwards.
+    /// The entitlements the event touched, as stored afterwards. For a `TRANSFER`, the previous
+    /// owners' entitlements it ended.
     pub entitlements: Vec<Entitlement>,
+    /// Whether `revenuecat:replay` applied the event, perhaps long after it happened, rather than a
+    /// delivery from RevenueCat. Skip receipts and welcome messages for these.
+    pub replayed: bool,
 }
 
 /// The package's service. Inject it with `Inject<RevenueCat>`.
@@ -179,6 +201,8 @@ pub struct Replayed {
     pub processed: u64,
     /// Events whose customer still isn't one of your users.
     pub ignored: u64,
+    /// Events from a store environment `REVENUECAT_ENVIRONMENTS` doesn't list.
+    pub other_environment: u64,
     /// Events still in a format this release doesn't understand.
     pub unsupported: u64,
     /// Events another process applied while the replay ran.
@@ -192,6 +216,7 @@ impl Replayed {
         match handled {
             Handled::Processed { .. } => self.processed += 1,
             Handled::Ignored { .. } => self.ignored += 1,
+            Handled::OtherEnvironment { .. } => self.other_environment += 1,
             Handled::Unsupported { .. } => self.unsupported += 1,
             Handled::Duplicate { .. } => self.duplicate += 1,
             Handled::Unauthorized | Handled::Invalid(_) => self.unreadable += 1,
@@ -209,7 +234,14 @@ struct Unapplied {
 
 #[derive(db::FromRow)]
 struct EventRow {
+    received_at: i64,
     processed_at: Option<i64>,
+}
+
+#[derive(db::FromRow)]
+struct Held {
+    last_event_at: i64,
+    active: bool,
 }
 
 #[derive(db::FromRow)]
@@ -307,8 +339,18 @@ impl Change<'_> {
                 .await
         })
         .await?;
-        let stored: Option<i64> = row.clone().lock_for_update().value("last_event_at").await?;
-        if stored.is_some_and(|stored| stored <= self.at) {
+        let held: Option<Held> = row
+            .clone()
+            .select(["last_event_at", "active"])
+            .lock_for_update()
+            .first()
+            .await?;
+        // Of two pieces of information from the same millisecond, the one that ends access wins,
+        // whichever arrives first.
+        let newer = held.is_some_and(|held| {
+            held.last_event_at < self.at || (held.last_event_at == self.at && (held.active || !self.active))
+        });
+        if newer {
             row.update(values! {
                 app_user_id: self.app_user_id,
                 environment: self.environment,
@@ -373,6 +415,10 @@ impl RevenueCat {
     /// [`Handled::Duplicate`]; an event older than what an entitlement already holds is recorded
     /// but leaves that entitlement as it is, so deliveries can arrive in any order.
     pub async fn process(&self, event: &WebhookEvent) -> laravel::Result<Handled> {
+        self.apply(event, false).await
+    }
+
+    async fn apply(&self, event: &WebhookEvent, replayed: bool) -> laravel::Result<Handled> {
         let event_key = crate::hex(&Sha256::digest(event.id.as_bytes()));
         let received_at = now_ms();
         let payload = event.body().to_string();
@@ -397,18 +443,23 @@ impl RevenueCat {
                     .await
             })
             .await?;
-            let recorded: Option<EventRow> = row.clone().select(["processed_at"]).lock_for_update().first().await?;
-            if recorded.is_some_and(|recorded| recorded.processed_at.is_some()) {
+            let recorded: Option<EventRow> = row
+                .clone()
+                .select(["received_at", "processed_at"])
+                .lock_for_update()
+                .first()
+                .await?;
+            if recorded
+                .as_ref()
+                .is_some_and(|recorded| recorded.processed_at.is_some())
+            {
                 return Ok(Handled::Duplicate {
                     event_id: event.id.clone(),
                 });
             }
 
-            if !event.is_supported() {
-                return Ok(Handled::Unsupported {
-                    event_id: event.id.clone(),
-                    api_version: event.api_version.clone(),
-                });
+            if let Some(left) = self.left_unapplied(event) {
+                return Ok(left);
             }
 
             let Some(user_id) = self.users.find(&event.app_user_ids()).await? else {
@@ -417,6 +468,10 @@ impl RevenueCat {
                 });
             };
 
+            // A replayed event without a time of its own counts from its first delivery, not now.
+            let at = event
+                .event_timestamp_ms
+                .unwrap_or_else(|| recorded.as_ref().map_or(received_at, |recorded| recorded.received_at));
             let mut keys = Vec::new();
             for entitlement in event.entitlements(default_entitlement) {
                 let change = Change {
@@ -428,13 +483,20 @@ impl RevenueCat {
                     environment: event.environment.as_deref(),
                     period_type: event.period_type.as_deref(),
                     purchased_at: event.purchased_at_ms,
-                    expires_at: event.expires_at_ms(),
+                    expires_at: event.expires_at_ms_given(Some(at)),
                     active: !event.ends_access(),
                     event_type: &event.event_type,
                     event_id: Some(&event.id),
-                    at: event.event_timestamp_ms.unwrap_or(received_at),
+                    at,
                 };
-                keys.push(change.store(driver).await?);
+                let key = change.store(driver).await?;
+                if event.event_type == "EXPIRATION" {
+                    keys.extend(end_temporary_grant(user_id.as_str(), &entitlement, &key, event, at).await?);
+                }
+                keys.push(key);
+            }
+            if event.event_type == "TRANSFER" {
+                keys.extend(self.end_transferred(&user_id, event, at).await?);
             }
 
             row.update(values! { processed_at: now_ms() }).await?;
@@ -444,6 +506,7 @@ impl RevenueCat {
                 event: event.clone(),
                 user_id: user_id.clone(),
                 entitlements: entitlements.clone(),
+                replayed,
             }
             .dispatch()
             .await?;
@@ -455,6 +518,58 @@ impl RevenueCat {
             })
         })
         .await
+    }
+
+    /// Why an event is recorded but not applied, whoever it is for: a format this release
+    /// doesn't understand, or an environment `REVENUECAT_ENVIRONMENTS` doesn't list.
+    fn left_unapplied(&self, event: &WebhookEvent) -> Option<Handled> {
+        if !event.is_supported() {
+            return Some(Handled::Unsupported {
+                event_id: event.id.clone(),
+                api_version: event.api_version.clone(),
+            });
+        }
+        if !self.config.accepts_environment(event.environment.as_deref()) {
+            return Some(Handled::OtherEnvironment {
+                event_id: event.id.clone(),
+                environment: event.environment.clone(),
+            });
+        }
+
+        None
+    }
+
+    /// End what a `TRANSFER` took from the users it moved purchases away from: their entitlements
+    /// last heard of under one of the app user ids it names. The user it moved them to keeps
+    /// theirs.
+    async fn end_transferred(&self, to: &UserId, event: &WebhookEvent, at: i64) -> laravel::Result<Vec<String>> {
+        let mut keys = Vec::new();
+        let mut from_users: Vec<UserId> = Vec::new();
+        for id in &event.transferred_from {
+            if let Some(from) = self.users.find(&[AppUserId::new(id.as_str())]).await?
+                && from != *to
+                && !from_users.contains(&from)
+            {
+                from_users.push(from);
+            }
+        }
+        for from in &from_users {
+            keys.extend(
+                end(
+                    from.as_str(),
+                    |row| {
+                        row.app_user_id
+                            .as_deref()
+                            .is_some_and(|id| event.transferred_from.iter().any(|from| from == id))
+                    },
+                    event,
+                    at,
+                )
+                .await?,
+            );
+        }
+
+        Ok(keys)
     }
 
     /// Ask RevenueCat's REST API for a user's entitlements and store what it says, turning off
@@ -486,7 +601,9 @@ impl RevenueCat {
 
     /// Apply every recorded event that hasn't been applied yet, oldest first: events for
     /// customers who weren't your users when they arrived, events in a format an earlier release
-    /// didn't understand, and events whose delivery failed part way.
+    /// didn't understand, events from an environment you have since accepted, and events whose
+    /// delivery failed part way. Listeners hear about them with
+    /// [`WebhookProcessed::replayed`] set.
     pub async fn replay(&self) -> laravel::Result<Replayed> {
         let mut replayed = Replayed::default();
         let mut after = 0_i64;
@@ -505,13 +622,25 @@ impl RevenueCat {
 
             for unapplied in batch {
                 match WebhookEvent::from_body(unapplied.payload.as_bytes()) {
-                    Ok(event) => replayed.count(&self.process(&event).await?),
+                    Ok(event) => replayed.count(&self.apply(&event, true).await?),
                     Err(_) => replayed.unreadable += 1,
                 }
             }
         }
 
         Ok(replayed)
+    }
+
+    /// Delete recorded events applied more than `days` days ago, and return how many. Their
+    /// bodies hold customers' subscriber attributes, which you may not want to keep. Events not
+    /// applied yet are kept for `revenuecat:replay`.
+    pub async fn prune(&self, days: u32) -> laravel::Result<u64> {
+        let before = now_ms() - i64::from(days) * 86_400_000;
+
+        db::table(EVENTS)
+            .filter(col("processed_at").is_not_null() & col("processed_at").lt(before))
+            .delete()
+            .await
     }
 
     /// Store a [`Subscriber`] you fetched yourself for one of your users, as
@@ -538,7 +667,11 @@ impl RevenueCat {
                 .await?;
 
             let mut expected = Vec::new();
-            for entitlement in &subscriber.entitlements {
+            for entitlement in subscriber
+                .entitlements
+                .iter()
+                .filter(|entitlement| self.config.accepts_environment(entitlement.environment.as_deref()))
+            {
                 let change = Change {
                     user_id,
                     entitlement: &entitlement.entitlement,
@@ -613,11 +746,14 @@ impl RevenueCat {
             .collect()
     }
 
-    /// The user's entitlements that grant access now.
+    /// The user's entitlements that grant access now, from a store environment
+    /// `REVENUECAT_ENVIRONMENTS` lists.
     pub async fn active_entitlements(&self, user: &UserId) -> laravel::Result<Vec<Entitlement>> {
         let now = laravel::now().timestamp();
         let mut entitlements = self.entitlements(user).await?;
-        entitlements.retain(|entitlement| entitlement.is_active_at(now));
+        entitlements.retain(|entitlement| {
+            entitlement.is_active_at(now) && self.config.accepts_environment(entitlement.environment.as_deref())
+        });
 
         Ok(entitlements)
     }
@@ -643,6 +779,63 @@ impl RevenueCat {
             .filter(|&entitlement| active.iter().any(|row| row.is(entitlement)))
             .collect())
     }
+}
+
+/// Turn off a user's active entitlements that `which` picks, unless they hold information newer
+/// than `at`, recording `event` as what ended them. Returns their keys.
+async fn end(
+    user_id: &str,
+    which: impl Fn(&Row) -> bool,
+    event: &WebhookEvent,
+    at: i64,
+) -> laravel::Result<Vec<String>> {
+    let rows: Vec<Row> = db::table(ENTITLEMENTS)
+        .filter(col("user_id").eq(user_id) & col("active").eq(true))
+        .lock_for_update()
+        .get()
+        .await?;
+    let ended: Vec<String> = rows
+        .into_iter()
+        .filter(|row| row.user_id == user_id && row.last_event_at <= at && which(row))
+        .map(|row| row.entitlement_key)
+        .collect();
+
+    if !ended.is_empty() {
+        db::table(ENTITLEMENTS)
+            .filter(col("entitlement_key").is_in(&ended))
+            .update(values! {
+                active: false,
+                last_event_type: event.event_type.as_str(),
+                last_event_id: event.id.as_str(),
+                last_event_at: at,
+            })
+            .await?;
+    }
+
+    Ok(ended)
+}
+
+/// End a user's temporary grant of an entitlement that the store never confirmed, when its
+/// `EXPIRATION` arrives. The expiration may name a product the grant didn't, so it can land on
+/// another row (`stored`).
+async fn end_temporary_grant(
+    user_id: &str,
+    entitlement: &str,
+    stored: &str,
+    event: &WebhookEvent,
+    at: i64,
+) -> laravel::Result<Vec<String>> {
+    end(
+        user_id,
+        |row| {
+            row.entitlement == entitlement
+                && row.entitlement_key != stored
+                && row.last_event_type == "TEMPORARY_ENTITLEMENT_GRANT"
+        },
+        event,
+        at,
+    )
+    .await
 }
 
 /// Lock the row `row` matches for the rest of the transaction, running `insert` first when it is
@@ -718,14 +911,21 @@ mod tests {
 
     #[test]
     fn the_header_must_match_exactly() {
-        let service = service(Some("Bearer s3cret"));
+        let service = service(Some(SECRET));
 
-        assert!(service.authorized(Some("Bearer s3cret")));
-        assert!(service.authorized(Some(" Bearer s3cret ")));
-        assert!(!service.authorized(Some("Bearer s3cre")));
-        assert!(!service.authorized(Some("bearer s3cret")));
+        assert!(service.authorized(Some(SECRET)));
+        assert!(service.authorized(Some(&format!(" {SECRET} "))));
+        assert!(!service.authorized(Some(&SECRET[..SECRET.len() - 1])));
+        assert!(!service.authorized(Some(&SECRET.to_lowercase())));
         assert!(!service.authorized(None));
     }
+
+    #[test]
+    fn a_short_header_is_never_authorized() {
+        assert!(!service(Some("Bearer s3cret")).authorized(Some("Bearer s3cret")));
+    }
+
+    const SECRET: &str = "Bearer 0123456789abcdef0123456789ABCDEF";
 
     #[test]
     fn nothing_is_authorized_without_a_configured_header() {
@@ -747,7 +947,7 @@ mod tests {
 
     #[test]
     fn debug_output_hides_the_secrets() {
-        let output = format!("{:?}", service(Some("Bearer hunter2")));
+        let output = format!("{:?}", service(Some("Bearer hunter2hunter2hunter2hunter2")));
 
         assert!(output.starts_with("RevenueCat { config: RevenueCatConfig {"));
         assert!(output.contains("[redacted]"));
@@ -756,10 +956,7 @@ mod tests {
 
     #[test]
     fn the_settings_in_use_are_the_ones_given() {
-        assert_eq!(
-            service(Some("Bearer s3cret")).config().webhook_authorization(),
-            Some("Bearer s3cret")
-        );
+        assert_eq!(service(Some(SECRET)).config().webhook_authorization(), Some(SECRET));
     }
 
     fn entitlement(active: bool, expires_at: Option<i64>) -> Entitlement {
@@ -820,7 +1017,13 @@ mod tests {
                 event_id: event_id.clone(),
                 api_version: None,
             },
-            Handled::Duplicate { event_id },
+            Handled::Duplicate {
+                event_id: event_id.clone(),
+            },
+            Handled::OtherEnvironment {
+                event_id,
+                environment: None,
+            },
             Handled::Unauthorized,
             Handled::Invalid(InvalidPayload::NotJson),
         ];
@@ -838,7 +1041,8 @@ mod tests {
                 ignored: 2,
                 unsupported: 3,
                 duplicate: 4,
-                unreadable: 11
+                other_environment: 5,
+                unreadable: 13
             }
         );
     }
