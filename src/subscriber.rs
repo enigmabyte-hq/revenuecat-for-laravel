@@ -57,10 +57,18 @@ impl Subscriber {
             .filter_map(|(identifier, entitlement)| {
                 let entitlement = entitlement.as_object()?;
                 let identifier = text(Some(&Value::from(identifier.as_str())))?;
-                let product_id = text(entitlement.get("product_identifier"));
-                let purchase = product_id
+                let product = text(entitlement.get("product_identifier"));
+                let purchase = product
                     .as_deref()
                     .and_then(|product| purchase(subscriptions, non_subscriptions, product));
+                // Google Play subscriptions have base plans. Webhooks name the product
+                // `subscription:base_plan`, while this API splits the two, so join them to land
+                // on the same entitlement row.
+                let plan = text(entitlement.get("product_plan_identifier"));
+                let product_id = match (product, plan) {
+                    (Some(product), Some(plan)) if !product.contains(':') => Some(format!("{product}:{plan}")),
+                    (product, _) => product,
+                };
                 let field = |key: &str| purchase.and_then(|purchase| purchase.get(key));
                 let upper = |key: &str| text(field(key)).map(|value| value.to_uppercase());
 
@@ -195,6 +203,34 @@ mod tests {
         assert_eq!(lifetime.store.as_deref(), Some("STRIPE"));
         assert_eq!(lifetime.environment.as_deref(), Some("PRODUCTION"));
         assert_eq!(lifetime.expires_at_ms, None);
+    }
+
+    #[test]
+    fn a_play_store_base_plan_is_named_as_webhooks_name_it() {
+        let subscriber = Subscriber::from_response(&json!({
+            "request_date_ms": 1_765_000_000_000_i64,
+            "subscriber": {
+                "original_app_user_id": "",
+                "entitlements": {
+                    "pro": {
+                        "product_identifier": "pro_sub",
+                        "product_plan_identifier": "yearly",
+                        "purchase_date": "2026-12-01T00:00:00.250000Z",
+                        "expires_date": "2027-12-01T00:00:00.250000Z",
+                    },
+                },
+                "subscriptions": {
+                    "pro_sub": { "store": "play_store", "is_sandbox": false, "product_plan_identifier": "yearly" },
+                },
+            },
+        }))
+        .unwrap();
+
+        let pro = &subscriber.entitlements[0];
+        assert_eq!(pro.product_id.as_deref(), Some("pro_sub:yearly"));
+        assert_eq!(pro.store.as_deref(), Some("PLAY_STORE"));
+        assert_eq!(pro.expires_at_ms, Some(1_827_619_200_250));
+        assert_eq!(subscriber.app_user_ids(), Vec::<String>::new());
     }
 
     #[test]
