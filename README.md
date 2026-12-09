@@ -109,7 +109,11 @@ pub async fn welcome_to_pro(event: Event<WebhookProcessed>) -> laravel::Result<(
 }
 ```
 
+Listeners run after the event is marked applied, so if one fails, RevenueCat's retry is a duplicate and runs no listener again. Keep listeners to quick steps, and push work that can fail, such as sending an email, onto your queue as a job, which retries it.
+
 When RevenueCat moves purchases between users (`TRANSFER`), refresh the user it moved them to from a listener, so they have access before their next renewal.
+
+`revenuecat:replay` applies recorded events that weren't applied when they arrived: after an upgrade that understands a new webhook format, once customers have signed up, or after you accept another environment. Its events reach listeners with `replayed` set, so you can skip receipts for old purchases.
 
 ## Commands
 

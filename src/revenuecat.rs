@@ -161,6 +161,10 @@ impl Handled {
 
 /// Dispatched once for each webhook event applied, after its transaction commits. Listen for it
 /// to send a receipt or unlock something.
+///
+/// The event is marked applied before your listeners run, so RevenueCat's retry of a delivery
+/// whose listener failed is a duplicate and runs no listener again. Push work that can fail onto
+/// your queue as a job, which retries it.
 #[derive(Clone, Debug, Event)]
 pub struct WebhookProcessed {
     /// The event.
@@ -170,6 +174,9 @@ pub struct WebhookProcessed {
     /// The entitlements the event touched, as stored afterwards. For a `TRANSFER`, the previous
     /// owners' entitlements it ended.
     pub entitlements: Vec<Entitlement>,
+    /// Whether `revenuecat:replay` applied the event, perhaps long after it happened, rather than a
+    /// delivery from RevenueCat. Skip receipts and welcome messages for these.
+    pub replayed: bool,
 }
 
 /// The package's service. Inject it with `Inject<RevenueCat>`.
@@ -408,6 +415,10 @@ impl RevenueCat {
     /// [`Handled::Duplicate`]; an event older than what an entitlement already holds is recorded
     /// but leaves that entitlement as it is, so deliveries can arrive in any order.
     pub async fn process(&self, event: &WebhookEvent) -> laravel::Result<Handled> {
+        self.apply(event, false).await
+    }
+
+    async fn apply(&self, event: &WebhookEvent, replayed: bool) -> laravel::Result<Handled> {
         let event_key = crate::hex(&Sha256::digest(event.id.as_bytes()));
         let received_at = now_ms();
         let payload = event.body().to_string();
@@ -495,6 +506,7 @@ impl RevenueCat {
                 event: event.clone(),
                 user_id: user_id.clone(),
                 entitlements: entitlements.clone(),
+                replayed,
             }
             .dispatch()
             .await?;
@@ -590,7 +602,8 @@ impl RevenueCat {
     /// Apply every recorded event that hasn't been applied yet, oldest first: events for
     /// customers who weren't your users when they arrived, events in a format an earlier release
     /// didn't understand, events from an environment you have since accepted, and events whose
-    /// delivery failed part way.
+    /// delivery failed part way. Listeners hear about them with
+    /// [`WebhookProcessed::replayed`] set.
     pub async fn replay(&self) -> laravel::Result<Replayed> {
         let mut replayed = Replayed::default();
         let mut after = 0_i64;
@@ -609,7 +622,7 @@ impl RevenueCat {
 
             for unapplied in batch {
                 match WebhookEvent::from_body(unapplied.payload.as_bytes()) {
-                    Ok(event) => replayed.count(&self.process(&event).await?),
+                    Ok(event) => replayed.count(&self.apply(&event, true).await?),
                     Err(_) => replayed.unreadable += 1,
                 }
             }

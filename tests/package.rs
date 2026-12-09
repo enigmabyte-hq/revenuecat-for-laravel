@@ -813,12 +813,15 @@ async fn a_replayed_event_without_a_time_counts_from_its_first_delivery(app: App
         })
         .await
         .unwrap();
+    let events = event::fake();
 
     deliver(&app, &purchase("e2", "RENEWAL", "42", now - DAY, Some(now + 30 * DAY))).await;
     let replayed = app.resolve::<RevenueCat>().await.replay().await.unwrap();
 
     assert_eq!(replayed.processed, 1);
     assert!(has_pro(&app, "42").await);
+    events.assert_dispatched_where::<WebhookProcessed>(|event| event.event.id == "e1" && event.replayed);
+    events.assert_dispatched_where::<WebhookProcessed>(|event| event.event.id == "e2" && !event.replayed);
 }
 
 #[laravel::test]
