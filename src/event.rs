@@ -4,6 +4,8 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
+use crate::ids::AppUserId;
+
 /// Event types that grant, extend or end an entitlement. Any other type (`TEST`, `TRANSFER`,
 /// `SUBSCRIBER_ALIAS`, `EXPERIMENT_ENROLLMENT`, `INVOICE_ISSUANCE`, ...) is recorded and passed to
 /// your listeners, but changes no entitlement.
@@ -163,8 +165,8 @@ impl WebhookEvent {
     /// Every app user id the event names, most specific first, each once: the app user id, the
     /// original one, the aliases, and for a `TRANSFER` the ids the purchases moved to.
     #[must_use]
-    pub fn app_user_ids(&self) -> Vec<String> {
-        let mut ids: Vec<String> = Vec::new();
+    pub fn app_user_ids(&self) -> Vec<AppUserId> {
+        let mut ids: Vec<AppUserId> = Vec::new();
         let transfer = if self.event_type == "TRANSFER" {
             self.transferred_to.as_slice()
         } else {
@@ -178,8 +180,8 @@ impl WebhookEvent {
             .chain(transfer);
 
         for id in candidates {
-            if !ids.contains(id) {
-                ids.push(id.clone());
+            if !ids.iter().any(|known| known == id.as_str()) {
+                ids.push(AppUserId::new(id.as_str()));
             }
         }
 
@@ -482,8 +484,8 @@ mod tests {
             let ids = event.app_user_ids();
 
             for (index, id) in ids.iter().enumerate() {
-                prop_assert!(!id.trim().is_empty());
-                prop_assert_eq!(id.trim(), id.as_str());
+                prop_assert!(!id.as_str().trim().is_empty());
+                prop_assert_eq!(id.as_str().trim(), id.as_str());
                 prop_assert!(!ids[..index].contains(id));
             }
         }

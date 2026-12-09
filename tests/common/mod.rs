@@ -14,7 +14,8 @@ use laravel::testing::prelude::*;
 use laravel::time::Timestamp;
 use proptest::prelude::*;
 use revenuecat_for_laravel::{
-    Entitlement, Handled, RevenueCat, RevenueCatServiceProvider, Subscriber, SubscriberEntitlement, WebhookEvent,
+    AppUserId, Entitlement, EntitlementId, Handled, RevenueCat, RevenueCatServiceProvider, Subscriber,
+    SubscriberEntitlement, UserId, WebhookEvent,
 };
 use serde_json::{Value, json};
 
@@ -73,7 +74,18 @@ const PRODUCTS: [(&str, &str); 3] = [
     ("PLAY_STORE", "pro_monthly"),
     ("STRIPE", "lifetime"),
 ];
-const ENTITLEMENTS: [&str; 2] = ["pro", "ads_free"];
+revenuecat_for_laravel::entitlements! {
+    /// The entitlements the tests' app defines in RevenueCat.
+    pub enum Access {
+        Pro = "pro",
+        AdsFree = "ads_free",
+    }
+}
+
+/// One of the tests' users.
+pub fn user(id: &str) -> UserId {
+    UserId::new(id)
+}
 const TYPES: [&str; 9] = [
     "INITIAL_PURCHASE",
     "RENEWAL",
@@ -116,7 +128,7 @@ fn fact() -> impl Strategy<Value = Fact> {
     (
         prop_oneof![6 => (0..USERS.len()).prop_map(Some), 1 => Just(None)],
         0..PRODUCTS.len(),
-        prop::collection::btree_set(0..ENTITLEMENTS.len(), 0..=2),
+        prop::collection::btree_set(0..Access::ALL.len(), 0..=2),
         0..TYPES.len(),
         prop_oneof![Just(None), (-30_i64..=-2).prop_map(Some), (2_i64..=60).prop_map(Some)],
         0_i64..1_000,
@@ -166,7 +178,7 @@ fn event_json(base: i64, index: usize, fact: &Fact) -> Value {
         "aliases": [app_user_id],
         "transferred_to": [app_user_id],
         "product_id": product,
-        "entitlement_ids": fact.entitlements.iter().map(|&e| ENTITLEMENTS[e]).collect::<Vec<_>>(),
+        "entitlement_ids": fact.entitlements.iter().map(|&e| Access::ALL[e].identifier()).collect::<Vec<_>>(),
         "store": store,
         "environment": "PRODUCTION",
         "period_type": "NORMAL",
@@ -197,13 +209,13 @@ pub struct Stored {
 impl From<&Entitlement> for Stored {
     fn from(entitlement: &Entitlement) -> Self {
         Self {
-            user_id: entitlement.user_id.clone(),
+            user_id: entitlement.user_id.as_str().to_owned(),
             entitlement: entitlement.entitlement.clone(),
             store: entitlement.store.clone(),
             product_id: entitlement.product_id.clone(),
             environment: entitlement.environment.clone(),
             period_type: entitlement.period_type.clone(),
-            app_user_id: entitlement.app_user_id.clone(),
+            app_user_id: entitlement.app_user_id.clone().map(AppUserId::into_string),
             purchased_at: entitlement.purchased_at.map(Timestamp::as_millisecond),
             expires_at: entitlement.expires_at.map(Timestamp::as_millisecond),
             active: entitlement.active,
@@ -281,7 +293,7 @@ impl Model {
         for &entitlement in &fact.entitlements {
             self.store(Stored {
                 user_id: USERS[user].to_owned(),
-                entitlement: ENTITLEMENTS[entitlement].to_owned(),
+                entitlement: Access::ALL[entitlement].identifier().to_owned(),
                 store: Some(store.to_owned()),
                 product_id: Some(product.to_owned()),
                 environment: Some("PRODUCTION".to_owned()),
@@ -307,7 +319,7 @@ impl Model {
             let (store, product) = PRODUCTS[product];
             let row = Stored {
                 user_id: user_id.to_owned(),
-                entitlement: ENTITLEMENTS[entitlement].to_owned(),
+                entitlement: Access::ALL[entitlement].identifier().to_owned(),
                 store: Some(store.to_owned()),
                 product_id: Some(product.to_owned()),
                 environment: Some("PRODUCTION".to_owned()),
@@ -377,7 +389,7 @@ fn subscriber(base: i64, user: usize, listed: &[(usize, usize, Option<i64>)], at
         entitlements: listed
             .iter()
             .map(|&(product, entitlement, expires_in_days)| SubscriberEntitlement {
-                entitlement: ENTITLEMENTS[entitlement].to_owned(),
+                entitlement: Access::ALL[entitlement].identifier().to_owned(),
                 product_id: Some(PRODUCTS[product].1.to_owned()),
                 store: Some(PRODUCTS[product].0.to_owned()),
                 environment: Some("PRODUCTION".to_owned()),
@@ -403,7 +415,14 @@ pub async fn deliver(service: &RevenueCat, base: i64, facts: &[Fact], index: usi
 pub async fn snapshot(service: &RevenueCat) -> Vec<Stored> {
     let mut rows = Vec::new();
     for user_id in USERS {
-        rows.extend(service.entitlements(user_id).await.unwrap().iter().map(Stored::from));
+        rows.extend(
+            service
+                .entitlements(&user(user_id))
+                .await
+                .unwrap()
+                .iter()
+                .map(Stored::from),
+        );
     }
     rows.sort();
     rows
@@ -426,26 +445,41 @@ async fn check_invariants(service: &RevenueCat, delivered: &BTreeSet<String>, ap
     let now = laravel::now().timestamp().as_millisecond();
     for user_id in USERS {
         let active = service
-            .active_entitlements(user_id)
+            .active_entitlements(&user(user_id))
             .await
             .map_err(|error| error.to_string())?;
-        for entitlement in ENTITLEMENTS {
+        let typed: Vec<Access> = service
+            .active(&user(user_id))
+            .await
+            .map_err(|error| error.to_string())?;
+        let mut from_rows_all = Vec::new();
+        for &entitlement in Access::ALL {
             let from_rows = rows.iter().any(|row| {
                 row.user_id == user_id
-                    && row.entitlement == entitlement
+                    && row.entitlement == entitlement.identifier()
                     && row.active
                     && row.expires_at.is_none_or(|expires_at| expires_at > now)
             });
-            let from_active = active.iter().any(|row| row.entitlement == entitlement);
+            if from_rows {
+                from_rows_all.push(entitlement);
+            }
+            let from_active = active
+                .iter()
+                .any(|row| row.is(entitlement) && row.id() == Some(entitlement));
             let has = service
-                .has_active(user_id, entitlement)
+                .has_active(&user(user_id), entitlement)
                 .await
                 .map_err(|error| error.to_string())?;
             if from_rows != from_active || from_rows != has {
                 return Err(format!(
-                    "user {user_id} {entitlement}: rows say {from_rows}, active_entitlements {from_active}, has_active {has}"
+                    "user {user_id} {entitlement:?}: rows say {from_rows}, active_entitlements {from_active}, has_active {has}"
                 ));
             }
+        }
+        if typed != from_rows_all {
+            return Err(format!(
+                "user {user_id}: rows say {from_rows_all:?}, active says {typed:?}"
+            ));
         }
     }
 
@@ -498,7 +532,11 @@ pub async fn play(service: &RevenueCat, facts: &[Fact], steps: &[Step]) -> Resul
                 let listed = listed(facts, indexes);
                 let at = moment(base, *at_offset, facts.len() + number);
                 service
-                    .apply_subscriber(USERS[*user], USERS[*user], &subscriber(base, *user, &listed, at))
+                    .apply_subscriber(
+                        &self::user(USERS[*user]),
+                        &AppUserId::new(USERS[*user]),
+                        &subscriber(base, *user, &listed, at),
+                    )
                     .await
                     .map_err(|error| format!("step {number}: {error}"))?;
                 (model.refresh(base, *user, &listed, at), Outcome::Refreshed)
@@ -513,7 +551,7 @@ pub async fn play(service: &RevenueCat, facts: &[Fact], steps: &[Step]) -> Resul
 
         for user_id in USERS {
             let stored = service
-                .entitlements(user_id)
+                .entitlements(&user(user_id))
                 .await
                 .map_err(|error| format!("step {number}: {error}"))?;
             let mut rows: Vec<Stored> = stored.iter().map(Stored::from).collect();
@@ -525,19 +563,19 @@ pub async fn play(service: &RevenueCat, facts: &[Fact], steps: &[Step]) -> Resul
                 ));
             }
 
-            for entitlement in ENTITLEMENTS {
+            for &entitlement in Access::ALL {
                 let modelled = expected_rows.iter().any(|row| {
-                    row.entitlement == entitlement
+                    row.entitlement == entitlement.identifier()
                         && row.active
                         && row.expires_at.is_none_or(|expires_at| expires_at > base)
                 });
                 let has = service
-                    .has_active(user_id, entitlement)
+                    .has_active(&user(user_id), entitlement)
                     .await
                     .map_err(|error| format!("step {number}: {error}"))?;
                 if modelled != has {
                     return Err(format!(
-                        "step {number}: user {user_id} {entitlement}: model {modelled}, service {has}"
+                        "step {number}: user {user_id} {entitlement:?}: model {modelled}, service {has}"
                     ));
                 }
             }

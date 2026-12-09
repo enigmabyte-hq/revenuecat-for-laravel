@@ -8,13 +8,13 @@ mod common;
 
 use std::sync::Arc;
 
-use common::{AUTHORIZATION, body, configure, create, now_ms};
+use common::{AUTHORIZATION, Access, body, configure, create, now_ms, user};
 use laravel::db;
 use laravel::event;
 use laravel::http::client;
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
-use revenuecat_for_laravel::{Handled, Replayed, RevenueCat, Users, UsersFuture, WebhookProcessed};
+use revenuecat_for_laravel::{AppUserId, Handled, Replayed, RevenueCat, UserId, Users, UsersFuture, WebhookProcessed};
 use serde_json::{Value, json};
 
 const DAY: i64 = 86_400_000;
@@ -45,9 +45,9 @@ async fn deliver(app: &Application, event: &Value) -> TestResponse {
         .await
 }
 
-async fn has_pro(app: &Application, user: &str) -> bool {
+async fn has_pro(app: &Application, id: &str) -> bool {
     let revenuecat = app.resolve::<RevenueCat>().await;
-    revenuecat.has_active(user, "pro").await.unwrap()
+    revenuecat.has_active(&user(id), Access::Pro).await.unwrap()
 }
 
 async fn count(table: &str) -> u64 {
@@ -68,7 +68,7 @@ async fn a_purchase_unlocks_the_entitlement(app: Application) {
     assert!(!has_pro(&app, "43").await);
 
     let revenuecat = app.resolve::<RevenueCat>().await;
-    let stored = revenuecat.entitlements("42").await.unwrap();
+    let stored = revenuecat.entitlements(&user("42")).await.unwrap();
     assert_eq!(stored.len(), 1);
     assert_eq!(stored[0].product_id.as_deref(), Some("pro_monthly"));
     assert_eq!(stored[0].store.as_deref(), Some("APP_STORE"));
@@ -149,7 +149,12 @@ async fn an_older_event_arriving_late_changes_nothing(app: Application) {
     deliver(&app, &old_expiry).await.assert_json_path("status", "processed");
 
     assert!(has_pro(&app, "42").await);
-    let stored = app.resolve::<RevenueCat>().await.entitlements("42").await.unwrap();
+    let stored = app
+        .resolve::<RevenueCat>()
+        .await
+        .entitlements(&user("42"))
+        .await
+        .unwrap();
     assert_eq!(stored[0].last_event_id.as_deref(), Some("e2"));
 }
 
@@ -213,8 +218,8 @@ async fn every_entitlement_a_product_grants_is_recorded(app: Application) {
     deliver(&app, &event).await.assert_ok();
 
     let revenuecat = app.resolve::<RevenueCat>().await;
-    assert!(revenuecat.has_active("42", "pro").await.unwrap());
-    assert!(revenuecat.has_active("42", "ads_free").await.unwrap());
+    assert!(revenuecat.has_active(&user("42"), Access::Pro).await.unwrap());
+    assert!(revenuecat.has_active(&user("42"), Access::AdsFree).await.unwrap());
 }
 
 #[laravel::test]
@@ -273,18 +278,18 @@ async fn the_service_reports_what_it_did(app: Application) {
 struct Prefixed;
 
 impl Users for Prefixed {
-    fn find<'a>(&'a self, app_user_ids: &'a [String]) -> UsersFuture<'a, Option<String>> {
+    fn find<'a>(&'a self, app_user_ids: &'a [AppUserId]) -> UsersFuture<'a, Option<UserId>> {
         Box::pin(async move {
             Ok(app_user_ids
                 .iter()
-                .filter_map(|id| id.strip_prefix("app-"))
+                .filter_map(|id| id.as_str().strip_prefix("app-"))
                 .find(|id| id.len() == 1 && id.chars().all(|c| ('1'..='9').contains(&c)))
-                .map(str::to_owned))
+                .map(UserId::new))
         })
     }
 
-    fn app_user_id<'a>(&'a self, user_id: &'a str) -> UsersFuture<'a, String> {
-        Box::pin(async move { Ok(format!("app-{user_id}")) })
+    fn app_user_id<'a>(&'a self, user_id: &'a UserId) -> UsersFuture<'a, AppUserId> {
+        Box::pin(async move { Ok(AppUserId::new(format!("app-{user_id}"))) })
     }
 }
 
@@ -336,7 +341,7 @@ async fn a_refresh_asks_revenuecat_and_stores_the_answer(app: Application) {
     );
     let revenuecat = app.resolve::<RevenueCat>().await;
 
-    let entitlements = revenuecat.refresh("7").await.unwrap();
+    let entitlements = revenuecat.refresh(&user("7")).await.unwrap();
 
     assert_eq!(entitlements.len(), 1);
     assert_eq!(entitlements[0].store.as_deref(), Some("APP_STORE"));
@@ -354,7 +359,7 @@ async fn a_refresh_turns_off_what_revenuecat_no_longer_lists(app: Application) {
     assert!(has_pro(&app, "7").await);
     let _http = client::fake().with("api.revenuecat.com/*", subscriber_response(now, &json!({})));
 
-    let entitlements = app.resolve::<RevenueCat>().await.refresh("7").await.unwrap();
+    let entitlements = app.resolve::<RevenueCat>().await.refresh(&user("7")).await.unwrap();
 
     assert_eq!(entitlements.len(), 1);
     assert!(!entitlements[0].active);
@@ -369,7 +374,11 @@ async fn app_user_ids_are_sent_as_one_path_segment() {
     app.scope(async || {
         let http = client::fake().with("*", subscriber_response(now_ms(), &json!({})));
 
-        app.resolve::<RevenueCat>().await.refresh("../admin?x=1").await.unwrap();
+        app.resolve::<RevenueCat>()
+            .await
+            .refresh(&user("../admin?x=1"))
+            .await
+            .unwrap();
 
         http.assert_sent(|request| request.url() == "https://api.revenuecat.com/v1/subscribers/..%2Fadmin%3Fx%3D1");
     })
@@ -383,7 +392,7 @@ async fn a_refresh_needs_the_secret_key() {
     app.scope(async || {
         let http = client::fake();
 
-        let error = app.resolve::<RevenueCat>().await.refresh("7").await.unwrap_err();
+        let error = app.resolve::<RevenueCat>().await.refresh(&user("7")).await.unwrap_err();
 
         assert!(error.to_string().contains("REVENUECAT_SECRET_KEY"), "{error}");
         http.assert_sent_count(0);
@@ -398,7 +407,7 @@ async fn a_failed_refresh_changes_nothing() {
     app.scope(async || {
         let _http = client::fake().with("*", 500);
 
-        assert!(app.resolve::<RevenueCat>().await.refresh("7").await.is_err());
+        assert!(app.resolve::<RevenueCat>().await.refresh(&user("7")).await.is_err());
         assert_eq!(count("revenuecat_entitlements").await, 0);
     })
     .await;
@@ -465,15 +474,15 @@ static LATE_SIGNED_UP: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 struct SignsUpLate;
 
 impl Users for SignsUpLate {
-    fn find<'a>(&'a self, app_user_ids: &'a [String]) -> UsersFuture<'a, Option<String>> {
+    fn find<'a>(&'a self, app_user_ids: &'a [AppUserId]) -> UsersFuture<'a, Option<UserId>> {
         let signed_up = LATE_SIGNED_UP.load(std::sync::atomic::Ordering::SeqCst);
         let found = signed_up && app_user_ids.iter().any(|id| id == "late");
 
-        Box::pin(async move { Ok(found.then(|| "late".to_owned())) })
+        Box::pin(async move { Ok(found.then(|| user("late"))) })
     }
 
-    fn app_user_id<'a>(&'a self, user_id: &'a str) -> UsersFuture<'a, String> {
-        Box::pin(async move { Ok(user_id.to_owned()) })
+    fn app_user_id<'a>(&'a self, user_id: &'a UserId) -> UsersFuture<'a, AppUserId> {
+        Box::pin(async move { Ok(AppUserId::new(user_id.as_str())) })
     }
 }
 
@@ -502,7 +511,12 @@ async fn replaying_applies_events_whose_customer_has_since_signed_up(app: Applic
         .assert_error_output_contains("Applied 2 events.");
 
     assert!(has_pro(&app, "late").await);
-    let stored = app.resolve::<RevenueCat>().await.entitlements("late").await.unwrap();
+    let stored = app
+        .resolve::<RevenueCat>()
+        .await
+        .entitlements(&user("late"))
+        .await
+        .unwrap();
     assert_eq!(stored[0].last_event_id.as_deref(), Some("e2"));
     assert_eq!(
         app.resolve::<RevenueCat>().await.replay().await.unwrap(),
@@ -525,11 +539,11 @@ async fn is_active_compares_the_expiry_with_the_current_time(app: Application) {
     .await;
     let revenuecat = app.resolve::<RevenueCat>().await;
 
-    assert!(revenuecat.entitlements("42").await.unwrap()[0].is_active());
-    assert!(!revenuecat.entitlements("43").await.unwrap()[0].is_active());
+    assert!(revenuecat.entitlements(&user("42")).await.unwrap()[0].is_active());
+    assert!(!revenuecat.entitlements(&user("43")).await.unwrap()[0].is_active());
 
     deliver(&app, &purchase("e3", "EXPIRATION", "42", now - DAY, Some(now + DAY))).await;
-    assert!(!revenuecat.entitlements("42").await.unwrap()[0].is_active());
+    assert!(!revenuecat.entitlements(&user("42")).await.unwrap()[0].is_active());
 }
 
 #[laravel::test(app = create)]
@@ -541,7 +555,12 @@ async fn an_event_without_a_time_counts_as_produced_when_it_arrived(app: Applica
     deliver(&app, &event).await.assert_ok();
     let after = now_ms();
 
-    let stored = app.resolve::<RevenueCat>().await.entitlements("42").await.unwrap();
+    let stored = app
+        .resolve::<RevenueCat>()
+        .await
+        .entitlements(&user("42"))
+        .await
+        .unwrap();
     let at = stored[0].last_event_at.as_millisecond();
     assert!((before..=after).contains(&at), "{before} <= {at} <= {after}");
 }
@@ -582,7 +601,7 @@ async fn a_refresh_leaves_alone_what_has_already_ended(app: Application) {
     deliver(&app, &ran_out).await;
     let _http = client::fake().with("api.revenuecat.com/*", subscriber_response(now, &json!({})));
 
-    let entitlements = app.resolve::<RevenueCat>().await.refresh("7").await.unwrap();
+    let entitlements = app.resolve::<RevenueCat>().await.refresh(&user("7")).await.unwrap();
 
     let types: Vec<&str> = entitlements.iter().map(|e| e.last_event_type.as_str()).collect();
     assert_eq!(types, ["EXPIRATION", "RENEWAL"]);

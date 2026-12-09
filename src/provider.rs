@@ -9,6 +9,7 @@ use laravel::foundation::ServiceProvider;
 use laravel::prelude::*;
 
 use crate::config::RevenueCatConfig;
+use crate::ids::UserId;
 use crate::revenuecat::RevenueCat;
 use crate::users::{AppUserIdIsUserId, Users};
 
@@ -75,7 +76,7 @@ pub async fn refresh(
     /// Your user id.
     user: String,
 ) -> laravel::Result<()> {
-    let entitlements = revenuecat.refresh(&user).await?;
+    let entitlements = revenuecat.refresh(&UserId::new(user.as_str())).await?;
     let active = entitlements
         .iter()
         .filter(|entitlement| entitlement.is_active())
