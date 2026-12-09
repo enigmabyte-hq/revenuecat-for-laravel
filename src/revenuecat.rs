@@ -227,6 +227,7 @@ struct Unapplied {
 
 #[derive(db::FromRow)]
 struct EventRow {
+    received_at: i64,
     processed_at: Option<i64>,
 }
 
@@ -431,8 +432,16 @@ impl RevenueCat {
                     .await
             })
             .await?;
-            let recorded: Option<EventRow> = row.clone().select(["processed_at"]).lock_for_update().first().await?;
-            if recorded.is_some_and(|recorded| recorded.processed_at.is_some()) {
+            let recorded: Option<EventRow> = row
+                .clone()
+                .select(["received_at", "processed_at"])
+                .lock_for_update()
+                .first()
+                .await?;
+            if recorded
+                .as_ref()
+                .is_some_and(|recorded| recorded.processed_at.is_some())
+            {
                 return Ok(Handled::Duplicate {
                     event_id: event.id.clone(),
                 });
@@ -448,7 +457,10 @@ impl RevenueCat {
                 });
             };
 
-            let at = event.event_timestamp_ms.unwrap_or(received_at);
+            // A replayed event without a time of its own counts from its first delivery, not now.
+            let at = event
+                .event_timestamp_ms
+                .unwrap_or_else(|| recorded.as_ref().map_or(received_at, |recorded| recorded.received_at));
             let mut keys = Vec::new();
             for entitlement in event.entitlements(default_entitlement) {
                 let change = Change {
@@ -460,7 +472,7 @@ impl RevenueCat {
                     environment: event.environment.as_deref(),
                     period_type: event.period_type.as_deref(),
                     purchased_at: event.purchased_at_ms,
-                    expires_at: event.expires_at_ms(),
+                    expires_at: event.expires_at_ms_given(Some(at)),
                     active: !event.ends_access(),
                     event_type: &event.event_type,
                     event_id: Some(&event.id),

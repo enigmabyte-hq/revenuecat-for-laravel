@@ -207,13 +207,22 @@ impl WebhookEvent {
     /// billing grace period, and no later than a day after a `TEMPORARY_ENTITLEMENT_GRANT`.
     #[must_use]
     pub fn expires_at_ms(&self) -> Option<i64> {
+        self.expires_at_ms_given(self.event_timestamp_ms)
+    }
+
+    /// [`expires_at_ms`](Self::expires_at_ms), counting a temporary grant from `at` when the event
+    /// has no time of its own.
+    pub(crate) fn expires_at_ms_given(&self, at: Option<i64>) -> Option<i64> {
         let expires = self
             .expiration_at_ms
             .map(|expires| expires.max(self.grace_period_expiration_at_ms.unwrap_or(expires)));
         if self.event_type != "TEMPORARY_ENTITLEMENT_GRANT" {
             return expires;
         }
-        match (expires, self.event_timestamp_ms.map(|at| at + TEMPORARY_GRANT_MS)) {
+        match (
+            expires,
+            self.event_timestamp_ms.or(at).map(|at| at + TEMPORARY_GRANT_MS),
+        ) {
             (Some(expires), Some(limit)) => Some(expires.min(limit)),
             (expires, limit) => expires.or(limit),
         }
@@ -348,6 +357,13 @@ mod tests {
         assert!(event(json!({ "type": "CANCELLATION" })).ends_access());
         assert!(!event(json!({ "type": "CANCELLATION", "expiration_at_ms": 1_601_336_705_000_i64 })).ends_access());
         assert!(!event(json!({ "type": "REFUND_REVERSED" })).ends_access());
+    }
+
+    #[test]
+    fn a_temporary_grant_without_a_time_counts_from_when_it_arrived() {
+        let grant = event(json!({ "type": "TEMPORARY_ENTITLEMENT_GRANT" }));
+        assert_eq!(grant.expires_at_ms(), None);
+        assert_eq!(grant.expires_at_ms_given(Some(1_000)), Some(1_000 + TEMPORARY_GRANT_MS));
     }
 
     #[test]

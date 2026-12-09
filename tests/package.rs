@@ -792,3 +792,31 @@ async fn an_ending_event_wins_a_tie(app: Application) {
 
     assert!(!has_pro(&app, "42").await);
 }
+
+#[laravel::test(app = create)]
+async fn a_replayed_event_without_a_time_counts_from_its_first_delivery(app: Application) {
+    use sha2::{Digest, Sha256};
+
+    let now = now_ms();
+    let mut late = purchase("e1", "EXPIRATION", "42", now, Some(now + 30 * DAY));
+    late.as_object_mut().unwrap().remove("event_timestamp_ms");
+    let key = Sha256::digest(b"e1")
+        .iter()
+        .fold(String::new(), |key, byte| key + &format!("{byte:02x}"));
+    db::table("revenuecat_events")
+        .insert(db::values! {
+            event_key: key.as_str(),
+            event_id: "e1",
+            type: "EXPIRATION",
+            payload: body(&late).as_str(),
+            received_at: now - 2 * DAY,
+        })
+        .await
+        .unwrap();
+
+    deliver(&app, &purchase("e2", "RENEWAL", "42", now - DAY, Some(now + 30 * DAY))).await;
+    let replayed = app.resolve::<RevenueCat>().await.replay().await.unwrap();
+
+    assert_eq!(replayed.processed, 1);
+    assert!(has_pro(&app, "42").await);
+}
