@@ -231,6 +231,12 @@ struct EventRow {
 }
 
 #[derive(db::FromRow)]
+struct Held {
+    last_event_at: i64,
+    active: bool,
+}
+
+#[derive(db::FromRow)]
 struct Row {
     entitlement_key: String,
     user_id: String,
@@ -325,8 +331,18 @@ impl Change<'_> {
                 .await
         })
         .await?;
-        let stored: Option<i64> = row.clone().lock_for_update().value("last_event_at").await?;
-        if stored.is_some_and(|stored| stored <= self.at) {
+        let held: Option<Held> = row
+            .clone()
+            .select(["last_event_at", "active"])
+            .lock_for_update()
+            .first()
+            .await?;
+        // Of two pieces of information from the same millisecond, the one that ends access wins,
+        // whichever arrives first.
+        let newer = held.is_some_and(|held| {
+            held.last_event_at < self.at || (held.last_event_at == self.at && (held.active || !self.active))
+        });
+        if newer {
             row.update(values! {
                 app_user_id: self.app_user_id,
                 environment: self.environment,

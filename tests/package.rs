@@ -783,3 +783,12 @@ async fn an_expiration_ends_an_unconfirmed_temporary_grant(app: Application) {
 
     assert!(!has_pro(&app, "42").await);
 }
+
+#[laravel::test(app = create)]
+async fn an_ending_event_wins_a_tie(app: Application) {
+    let now = now_ms();
+    deliver(&app, &purchase("e1", "EXPIRATION", "42", now, Some(now + 30 * DAY))).await;
+    deliver(&app, &purchase("e2", "RENEWAL", "42", now, Some(now + 30 * DAY))).await;
+
+    assert!(!has_pro(&app, "42").await);
+}
