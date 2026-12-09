@@ -14,6 +14,7 @@ use subtle::ConstantTimeEq;
 
 use crate::config::RevenueCatConfig;
 use crate::event::{InvalidPayload, WebhookEvent};
+use crate::ids::{AppUserId, EntitlementId, UserId};
 use crate::subscriber::Subscriber;
 use crate::users::Users;
 
@@ -27,7 +28,7 @@ pub const SUBSCRIBER_REFRESH: &str = "SUBSCRIBER_REFRESH";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Entitlement {
     /// Your user id.
-    pub user_id: String,
+    pub user_id: UserId,
     /// The entitlement's identifier in RevenueCat.
     pub entitlement: String,
     /// The product that grants it.
@@ -39,7 +40,7 @@ pub struct Entitlement {
     /// `NORMAL`, `TRIAL`, `INTRO`, ...
     pub period_type: Option<String>,
     /// The app user id the newest information came for.
-    pub app_user_id: Option<String>,
+    pub app_user_id: Option<AppUserId>,
     /// When it was purchased.
     pub purchased_at: Option<Timestamp>,
     /// When it stops granting access, or `None` if it never does.
@@ -56,6 +57,18 @@ pub struct Entitlement {
 }
 
 impl Entitlement {
+    /// Whether it is this one of your entitlements.
+    #[must_use]
+    pub fn is<E: EntitlementId>(&self, entitlement: E) -> bool {
+        self.entitlement == entitlement.identifier()
+    }
+
+    /// Which of your entitlements it is, or `None` for one your enum doesn't declare.
+    #[must_use]
+    pub fn id<E: EntitlementId>(&self) -> Option<E> {
+        E::from_identifier(&self.entitlement)
+    }
+
     /// Whether it grants access now.
     #[must_use]
     pub fn is_active(&self) -> bool {
@@ -100,7 +113,7 @@ pub enum Handled {
         /// RevenueCat's event id.
         event_id: String,
         /// Your user id.
-        user_id: String,
+        user_id: UserId,
         /// The entitlements the event touched, as stored afterwards. An event older than what is
         /// already stored leaves them as they were.
         entitlements: Vec<Entitlement>,
@@ -139,7 +152,7 @@ pub struct WebhookProcessed {
     /// The event.
     pub event: WebhookEvent,
     /// Your user id.
-    pub user_id: String,
+    pub user_id: UserId,
     /// The entitlements the event touched, as stored afterwards.
     pub entitlements: Vec<Entitlement>,
 }
@@ -225,13 +238,13 @@ impl Row {
         };
 
         Ok(Entitlement {
-            user_id: self.user_id,
+            user_id: UserId::new(self.user_id),
             entitlement: self.entitlement,
             product_id: self.product_id,
             store: self.store,
             environment: self.environment,
             period_type: self.period_type,
-            app_user_id: self.app_user_id,
+            app_user_id: self.app_user_id.map(AppUserId::new),
             purchased_at: self.purchased_at.map(time).transpose()?,
             expires_at: self.expires_at.map(time).transpose()?,
             active: self.active,
@@ -407,7 +420,7 @@ impl RevenueCat {
             let mut keys = Vec::new();
             for entitlement in event.entitlements(default_entitlement) {
                 let change = Change {
-                    user_id: &user_id,
+                    user_id: user_id.as_str(),
                     entitlement: &entitlement,
                     app_user_id: event.app_user_id.as_deref(),
                     product_id: event.product_id.as_deref(),
@@ -447,7 +460,7 @@ impl RevenueCat {
     /// Ask RevenueCat's REST API for a user's entitlements and store what it says, turning off
     /// any this user had under the same app user ids that RevenueCat no longer lists. Needs
     /// `REVENUECAT_SECRET_KEY`. Returns all the user's entitlements afterwards.
-    pub async fn refresh(&self, user_id: &str) -> laravel::Result<Vec<Entitlement>> {
+    pub async fn refresh(&self, user_id: &UserId) -> laravel::Result<Vec<Entitlement>> {
         let secret_key = self
             .config
             .secret_key()
@@ -505,14 +518,15 @@ impl RevenueCat {
     /// [`refresh`](Self::refresh) does. `app_user_id` is the id you asked RevenueCat about.
     pub async fn apply_subscriber(
         &self,
-        user_id: &str,
-        app_user_id: &str,
+        user: &UserId,
+        app_user_id: &AppUserId,
         subscriber: &Subscriber,
     ) -> laravel::Result<Vec<Entitlement>> {
+        let user_id = user.as_str();
         let at = subscriber.request_date_ms.unwrap_or_else(now_ms);
-        let canonical = subscriber.app_user_id.as_deref().unwrap_or(app_user_id);
+        let canonical = subscriber.app_user_id.as_deref().unwrap_or(app_user_id.as_str());
         let mut known = subscriber.app_user_ids();
-        known.push(app_user_id.to_owned());
+        known.push(app_user_id.clone());
 
         db::transaction_with_attempts(self.config.transaction_attempts, async |tx| {
             let driver = tx.driver();
@@ -555,7 +569,10 @@ impl RevenueCat {
                         && !expected.contains(&row.entitlement_key)
                         && row.last_event_at <= at
                         && row.expires_at.is_none_or(|expires_at| expires_at > at)
-                        && row.app_user_id.as_ref().is_none_or(|id| known.contains(id))
+                        && row
+                            .app_user_id
+                            .as_deref()
+                            .is_none_or(|id| known.iter().any(|known| known == id))
                 })
                 .map(|row| row.entitlement_key)
                 .collect();
@@ -576,11 +593,12 @@ impl RevenueCat {
         })
         .await?;
 
-        self.entitlements(user_id).await
+        self.entitlements(user).await
     }
 
     /// Every entitlement stored for a user, active or not, by entitlement.
-    pub async fn entitlements(&self, user_id: &str) -> laravel::Result<Vec<Entitlement>> {
+    pub async fn entitlements(&self, user: &UserId) -> laravel::Result<Vec<Entitlement>> {
+        let user_id = user.as_str();
         let rows: Vec<Row> = db::table(ENTITLEMENTS)
             .filter(col("user_id").eq(user_id))
             .order_by(col("entitlement"))
@@ -596,21 +614,34 @@ impl RevenueCat {
     }
 
     /// The user's entitlements that grant access now.
-    pub async fn active_entitlements(&self, user_id: &str) -> laravel::Result<Vec<Entitlement>> {
+    pub async fn active_entitlements(&self, user: &UserId) -> laravel::Result<Vec<Entitlement>> {
         let now = laravel::now().timestamp();
-        let mut entitlements = self.entitlements(user_id).await?;
+        let mut entitlements = self.entitlements(user).await?;
         entitlements.retain(|entitlement| entitlement.is_active_at(now));
 
         Ok(entitlements)
     }
 
-    /// Whether the user has this entitlement now, from any purchase.
-    pub async fn has_active(&self, user_id: &str, entitlement: &str) -> laravel::Result<bool> {
+    /// Whether the user has this entitlement now, from any purchase. Declare your entitlements
+    /// with [`entitlements!`](crate::entitlements).
+    pub async fn has_active<E: EntitlementId>(&self, user: &UserId, entitlement: E) -> laravel::Result<bool> {
         Ok(self
-            .active_entitlements(user_id)
+            .active_entitlements(user)
             .await?
             .iter()
-            .any(|active| active.entitlement == entitlement))
+            .any(|active| active.is(entitlement)))
+    }
+
+    /// Which of your entitlements the user has now, from any purchase, each once, in declaration
+    /// order.
+    pub async fn active<E: EntitlementId>(&self, user: &UserId) -> laravel::Result<Vec<E>> {
+        let active = self.active_entitlements(user).await?;
+
+        Ok(E::ALL
+            .iter()
+            .copied()
+            .filter(|&entitlement| active.iter().any(|row| row.is(entitlement)))
+            .collect())
     }
 }
 
@@ -734,7 +765,7 @@ mod tests {
     fn entitlement(active: bool, expires_at: Option<i64>) -> Entitlement {
         let time = |millis| Timestamp::from_millisecond(millis).unwrap();
         Entitlement {
-            user_id: "42".to_owned(),
+            user_id: UserId::new("42"),
             entitlement: "pro".to_owned(),
             product_id: None,
             store: None,
@@ -779,7 +810,7 @@ mod tests {
         let outcomes = [
             Handled::Processed {
                 event_id: event_id.clone(),
-                user_id: "42".to_owned(),
+                user_id: UserId::new("42"),
                 entitlements: Vec::new(),
             },
             Handled::Ignored {

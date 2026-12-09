@@ -10,7 +10,7 @@
 use laravel::db;
 use laravel::testing::prelude::*;
 use revenuecat_for_laravel::{
-    Handled, RevenueCat, RevenueCatServiceProvider, Subscriber, SubscriberEntitlement, WebhookEvent,
+    AppUserId, Handled, RevenueCat, RevenueCatServiceProvider, Subscriber, SubscriberEntitlement, UserId, WebhookEvent,
 };
 use serde_json::{Value, json};
 
@@ -113,7 +113,7 @@ async fn racing_deliveries_apply_each_event_once_and_the_newest_wins() {
                 handled.as_ref().unwrap(),
                 Handled::Processed { .. } | Handled::Duplicate { .. }
             )));
-            assert_eq!(revenuecat.entitlements(&user).await.unwrap().len(), 2);
+            assert_eq!(revenuecat.entitlements(&UserId::new(&user)).await.unwrap().len(), 2);
 
             // Different events for the same purchase, delivered at once in no particular order,
             // leave it as the newest one says.
@@ -135,7 +135,7 @@ async fn racing_deliveries_apply_each_event_once_and_the_newest_wins() {
                     .all(|handled| matches!(handled.as_ref().unwrap(), Handled::Processed { .. }))
             );
 
-            for stored in revenuecat.entitlements(&user).await.unwrap() {
+            for stored in revenuecat.entitlements(&UserId::new(&user)).await.unwrap() {
                 assert_eq!(
                     stored.last_event_id.as_deref(),
                     Some(newest.id.as_str()),
@@ -168,16 +168,17 @@ async fn racing_deliveries_apply_each_event_once_and_the_newest_wins() {
                     request_date_ms: Some(base + i64::try_from(racer).unwrap()),
                 })
                 .collect();
+            let (user_id, app_user_id) = (UserId::new(&user), AppUserId::new(&user));
             let event_race = revenuecat.process(&late_expiry);
             let refresh_race = all(refreshes
                 .iter()
-                .map(|subscriber| revenuecat.apply_subscriber(&user, &user, subscriber)));
+                .map(|subscriber| revenuecat.apply_subscriber(&user_id, &app_user_id, subscriber)));
             let (handled, refresh_results) = all_two(event_race, refresh_race).await;
             handled.unwrap();
             assert!(refresh_results.iter().all(Result::is_ok));
 
             let pro = revenuecat
-                .entitlements(&user)
+                .entitlements(&UserId::new(&user))
                 .await
                 .unwrap()
                 .into_iter()

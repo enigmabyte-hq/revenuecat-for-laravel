@@ -4,6 +4,7 @@ use laravel::time::Timestamp;
 use serde_json::{Map, Value};
 
 use crate::event::{list, millis, text};
+use crate::ids::AppUserId;
 
 /// A subscriber's entitlements, as RevenueCat reports them right now.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -107,16 +108,16 @@ impl Subscriber {
 
     /// Every app user id this subscriber is known by, each once.
     #[must_use]
-    pub fn app_user_ids(&self) -> Vec<String> {
-        let mut ids: Vec<String> = Vec::new();
+    pub fn app_user_ids(&self) -> Vec<AppUserId> {
+        let mut ids: Vec<AppUserId> = Vec::new();
         for id in self
             .app_user_id
             .iter()
             .chain(&self.original_app_user_id)
             .chain(&self.aliases)
         {
-            if !ids.contains(id) {
-                ids.push(id.clone());
+            if !ids.iter().any(|known| known == id.as_str()) {
+                ids.push(AppUserId::new(id.as_str()));
             }
         }
 
@@ -238,7 +239,7 @@ mod tests {
         assert_eq!(pro.product_id.as_deref(), Some("pro_sub:yearly"));
         assert_eq!(pro.store.as_deref(), Some("PLAY_STORE"));
         assert_eq!(pro.expires_at_ms, Some(1_827_619_200_250));
-        assert_eq!(subscriber.app_user_ids(), Vec::<String>::new());
+        assert_eq!(subscriber.app_user_ids(), Vec::<AppUserId>::new());
     }
 
     #[test]

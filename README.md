@@ -8,7 +8,7 @@ Not affiliated with or endorsed by RevenueCat, Inc.
 > This is a package for **Laravel for Rust** (the `laravel-rust` crate, in beta), not for PHP Laravel. Until 1.0 its API may change between minor versions.
 
 ```rust
-if revenuecat.has_active(&user.id.to_string(), "pro").await? {
+if revenuecat.has_active(&UserId::new(user.id.to_string()), Access::Pro).await? {
     // Show the pro features.
 }
 ```
@@ -64,17 +64,30 @@ Your app logs in to RevenueCat with an app user id. By default the package takes
 })
 ```
 
-User ids are stored as text, so integer, UUID and ULID keys all work. An event for someone who isn't one of your users is recorded and answered with 200, and applied if RevenueCat delivers it again once they are.
+Your user ids are `UserId` and RevenueCat's are `AppUserId`, so one can't be passed for the other. Both are stored as text, so integer, UUID and ULID keys all work. An event for someone who isn't one of your users is recorded and answered with 200, and applied if RevenueCat delivers it again once they are.
 
 ## Reading entitlements
 
+Declare the entitlements you set up in RevenueCat, so a misspelt one doesn't compile:
+
+```rust
+revenuecat_for_laravel::entitlements! {
+    pub enum Access {
+        Pro = "pro",
+        AdsFree = "ads_free",
+    }
+}
+```
+
 ```rust
 let revenuecat: Inject<RevenueCat>;
+let user = UserId::new(user.id.to_string());
 
-revenuecat.has_active(user_id, "pro").await?;       // bool
-revenuecat.active_entitlements(user_id).await?;     // what grants access now
-revenuecat.entitlements(user_id).await?;            // everything stored, with store, product and expiry
-revenuecat.refresh(user_id).await?;                 // ask RevenueCat, then store its answer
+revenuecat.has_active(&user, Access::Pro).await?;   // bool
+revenuecat.active::<Access>(&user).await?;          // Vec<Access> that grant access now
+revenuecat.active_entitlements(&user).await?;       // the rows behind them
+revenuecat.entitlements(&user).await?;              // everything stored, with store, product and expiry
+revenuecat.refresh(&user).await?;                   // ask RevenueCat, then store its answer
 ```
 
 A cancelled subscription keeps access until its expiry date. So does a paused one, until RevenueCat sends the `EXPIRATION`, which ends access at once. A `TEMPORARY_ENTITLEMENT_GRANT` lasts a day at most, and a billing grace period keeps access until it ends. Events that aren't about entitlements, such as `TEST`, `TRANSFER` or `EXPERIMENT_ENROLLMENT`, are recorded but unlock nothing.
