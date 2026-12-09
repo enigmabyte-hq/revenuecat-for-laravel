@@ -67,6 +67,8 @@ Your app logs in to RevenueCat with an app user id. By default the package takes
 
 Your user ids are `UserId` and RevenueCat's are `AppUserId`, so one can't be passed for the other. Both are stored as text, so integer, UUID and ULID keys all work. An event for someone who isn't one of your users is recorded and answered with 200, and applied if RevenueCat delivers it again once they are.
 
+Your app chooses its app user id. RevenueCat [recommends](https://www.revenuecat.com/docs/customers/identifying-customers) random ids, such as UUIDs, rather than sequential ones.
+
 ## Reading entitlements
 
 Declare the entitlements you set up in RevenueCat, so a misspelt one doesn't compile:
