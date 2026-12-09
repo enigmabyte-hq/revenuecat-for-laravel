@@ -1,5 +1,7 @@
 # revenuecat-for-laravel
 
+Not affiliated with or endorsed by RevenueCat, Inc.
+
 [RevenueCat](https://www.revenuecat.com) webhooks and entitlements for [Laravel for Rust](https://laravel.com/rust). Your mobile apps stay native and sell through the App Store and Google Play. Your Rust backend finds out what each user has paid for and unlocks it.
 
 > [!NOTE]
