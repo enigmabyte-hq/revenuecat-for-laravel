@@ -23,9 +23,14 @@ pub const ENTITLEMENT_EVENTS: [&str; 12] = [
 ];
 
 /// Event types that end access at once, whatever the expiry date says. Every other entitlement
-/// event leaves access on until the expiry date (a cancelled subscription runs to the end of the
-/// period it was paid for).
-pub const ENDING_EVENTS: [&str; 2] = ["EXPIRATION", "SUBSCRIPTION_PAUSED"];
+/// event leaves access on until the expiry date: a cancelled subscription runs to the end of the
+/// period it was paid for, and a `SUBSCRIPTION_PAUSED` subscription pauses at the end of its
+/// period, when RevenueCat sends an `EXPIRATION`.
+pub const ENDING_EVENTS: [&str; 1] = ["EXPIRATION"];
+
+/// How long a `TEMPORARY_ENTITLEMENT_GRANT` lasts at most. RevenueCat sends it with no expiry
+/// while a store can't confirm a purchase, and the grant lasts at most 24 hours.
+pub const TEMPORARY_GRANT_MS: i64 = 24 * 60 * 60 * 1000;
 
 /// Why a webhook body was refused.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -74,6 +79,8 @@ pub struct WebhookEvent {
     pub purchased_at_ms: Option<i64>,
     /// When the purchase stops granting access, if it ever does.
     pub expiration_at_ms: Option<i64>,
+    /// When a billing grace period ends, for a `BILLING_ISSUE` during one.
+    pub grace_period_expiration_at_ms: Option<i64>,
     /// When RevenueCat produced the event.
     pub event_timestamp_ms: Option<i64>,
     /// The body's `api_version`, if it had one.
@@ -130,6 +137,7 @@ impl WebhookEvent {
             period_type: upper("period_type"),
             purchased_at_ms: time("purchased_at_ms"),
             expiration_at_ms: time("expiration_at_ms"),
+            grace_period_expiration_at_ms: time("grace_period_expiration_at_ms"),
             event_timestamp_ms: time("event_timestamp_ms"),
             api_version: None,
             raw: Value::Object(event.clone()),
@@ -188,6 +196,22 @@ impl WebhookEvent {
     #[must_use]
     pub fn ends_access(&self) -> bool {
         ENDING_EVENTS.contains(&self.event_type.as_str())
+    }
+
+    /// When the access this event grants ends, if it ever does: the expiry, or the end of a later
+    /// billing grace period, and no later than a day after a `TEMPORARY_ENTITLEMENT_GRANT`.
+    #[must_use]
+    pub fn expires_at_ms(&self) -> Option<i64> {
+        let expires = self
+            .expiration_at_ms
+            .map(|expires| expires.max(self.grace_period_expiration_at_ms.unwrap_or(expires)));
+        if self.event_type != "TEMPORARY_ENTITLEMENT_GRANT" {
+            return expires;
+        }
+        match (expires, self.event_timestamp_ms.map(|at| at + TEMPORARY_GRANT_MS)) {
+            (Some(expires), Some(limit)) => Some(expires.min(limit)),
+            (expires, limit) => expires.or(limit),
+        }
     }
 
     /// The entitlements this event changes: the ones it names, or else `default`, or none for an
@@ -285,6 +309,46 @@ mod tests {
             panic!("not an object")
         };
         WebhookEvent::from_event(&event).unwrap()
+    }
+
+    #[test]
+    fn a_paused_subscription_keeps_access_until_it_expires() {
+        let paused = event(json!({ "type": "SUBSCRIPTION_PAUSED", "expiration_at_ms": 1_655_366_648_845_i64 }));
+        assert!(!paused.ends_access());
+        assert_eq!(paused.expires_at_ms(), Some(1_655_366_648_845));
+        assert!(event(json!({ "type": "EXPIRATION" })).ends_access());
+    }
+
+    #[test]
+    fn a_temporary_grant_lasts_a_day_at_most() {
+        let at = 1_744_824_815_307_i64;
+        let grant = event(json!({ "type": "TEMPORARY_ENTITLEMENT_GRANT", "event_timestamp_ms": at }));
+        assert_eq!(grant.expires_at_ms(), Some(at + TEMPORARY_GRANT_MS));
+
+        let longer = event(json!({
+            "type": "TEMPORARY_ENTITLEMENT_GRANT",
+            "event_timestamp_ms": at,
+            "expiration_at_ms": at + 2 * TEMPORARY_GRANT_MS,
+        }));
+        assert_eq!(longer.expires_at_ms(), Some(at + TEMPORARY_GRANT_MS));
+    }
+
+    #[test]
+    fn a_billing_grace_period_extends_access() {
+        let issue = event(json!({
+            "type": "BILLING_ISSUE",
+            "expiration_at_ms": 1_601_319_047_000_i64,
+            "grace_period_expiration_at_ms": 1_601_933_447_000_i64,
+        }));
+        assert_eq!(issue.expires_at_ms(), Some(1_601_933_447_000));
+
+        let past = event(json!({
+            "type": "BILLING_ISSUE",
+            "expiration_at_ms": 1_601_319_047_000_i64,
+            "grace_period_expiration_at_ms": 1_600_000_000_000_i64,
+        }));
+        assert_eq!(past.expires_at_ms(), Some(1_601_319_047_000));
+        assert_eq!(event(json!({ "type": "RENEWAL" })).expires_at_ms(), None);
     }
 
     #[test]

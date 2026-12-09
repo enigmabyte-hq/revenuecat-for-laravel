@@ -420,7 +420,7 @@ impl RevenueCat {
                     environment: event.environment.as_deref(),
                     period_type: event.period_type.as_deref(),
                     purchased_at: event.purchased_at_ms,
-                    expires_at: event.expiration_at_ms,
+                    expires_at: event.expires_at_ms(),
                     active: !event.ends_access(),
                     event_type: &event.event_type,
                     event_id: Some(&event.id),

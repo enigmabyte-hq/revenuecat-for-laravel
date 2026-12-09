@@ -137,7 +137,7 @@ async fn racing_deliveries_apply_each_event_once_and_the_newest_wins() {
                 assert_eq!(stored.active, !newest.ends_access(), "round {round}");
                 assert_eq!(
                     stored.expires_at.map(laravel::time::Timestamp::as_millisecond),
-                    newest.expiration_at_ms
+                    newest.expires_at_ms()
                 );
             }
 
