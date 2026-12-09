@@ -91,7 +91,7 @@ revenuecat.entitlements(&user).await?;              // everything stored, with s
 revenuecat.refresh(&user).await?;                   // ask RevenueCat, then store its answer
 ```
 
-A cancelled subscription keeps access until its expiry date. So does a paused one, until RevenueCat sends the `EXPIRATION`, which ends access at once. A refunded purchase that never expires (RevenueCat sends a `CANCELLATION` without an expiry) loses access at once, and gets it back on a `REFUND_REVERSED`. A `TEMPORARY_ENTITLEMENT_GRANT` lasts a day at most, and a billing grace period keeps access until it ends. Events that aren't about entitlements, such as `TEST`, `TRANSFER` or `EXPERIMENT_ENROLLMENT`, are recorded but unlock nothing.
+A cancelled subscription keeps access until its expiry date. So does a paused one, until RevenueCat sends the `EXPIRATION`, which ends access at once. A refunded purchase that never expires (RevenueCat sends a `CANCELLATION` without an expiry) loses access at once, and gets it back on a `REFUND_REVERSED`. A `TEMPORARY_ENTITLEMENT_GRANT` lasts a day at most, and a billing grace period keeps access until it ends. A `TRANSFER` ends what the users it moved purchases away from had under the app user ids it names. The user it moved them to gets them with the next event, or when you refresh them. Other events that aren't about entitlements, such as `TEST` or `EXPERIMENT_ENROLLMENT`, are recorded but unlock nothing.
 
 Purchases from a store environment that `REVENUECAT_ENVIRONMENTS` doesn't list are recorded but grant nothing. By default that means sandbox purchases (from TestFlight, say) count everywhere except where `APP_ENV` is `production`.
 
@@ -109,7 +109,7 @@ pub async fn welcome_to_pro(event: Event<WebhookProcessed>) -> laravel::Result<(
 }
 ```
 
-When RevenueCat moves purchases between users (`TRANSFER`), refresh both users from a listener to bring their entitlements up to date.
+When RevenueCat moves purchases between users (`TRANSFER`), refresh the user it moved them to from a listener, so they have access before their next renewal.
 
 There is also a `revenuecat:refresh {user}` command.
 

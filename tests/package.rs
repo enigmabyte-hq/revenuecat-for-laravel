@@ -707,3 +707,55 @@ async fn a_refresh_ignores_sandbox_purchases(app: Application) {
 
     assert_eq!(entitlements, []);
 }
+
+#[laravel::test(app = create)]
+async fn a_transfer_ends_access_for_the_user_it_moved_purchases_from(app: Application) {
+    let now = now_ms();
+    deliver(&app, &lifetime("e1", "NON_RENEWING_PURCHASE", "42", now - DAY)).await;
+    let mut other = lifetime("e2", "NON_RENEWING_PURCHASE", "42", now - DAY);
+    other["app_user_id"] = json!("$RCAnonymousID:web");
+    other["aliases"] = json!(["$RCAnonymousID:web", "42"]);
+    other["product_id"] = json!("pro_web");
+    deliver(&app, &other).await;
+
+    let transfer = json!({
+        "id": "e3",
+        "type": "TRANSFER",
+        "transferred_from": ["42", "$RCAnonymousID:abc"],
+        "transferred_to": ["43"],
+        "event_timestamp_ms": now,
+    });
+    deliver(&app, &transfer).await.assert_json_path("status", "processed");
+
+    let stored = app
+        .resolve::<RevenueCat>()
+        .await
+        .entitlements(&user("42"))
+        .await
+        .unwrap();
+    let pro_lifetime = stored
+        .iter()
+        .find(|e| e.product_id.as_deref() == Some("pro_lifetime"))
+        .unwrap();
+    assert!(!pro_lifetime.is_active());
+    assert_eq!(pro_lifetime.last_event_type, "TRANSFER");
+    // Bought under another app user id, which the transfer doesn't name.
+    assert!(has_pro(&app, "42").await);
+}
+
+#[laravel::test(app = create)]
+async fn a_transfer_between_ids_of_the_same_user_ends_nothing(app: Application) {
+    let now = now_ms();
+    deliver(&app, &lifetime("e1", "NON_RENEWING_PURCHASE", "42", now - DAY)).await;
+
+    let transfer = json!({
+        "id": "e2",
+        "type": "TRANSFER",
+        "transferred_from": ["42"],
+        "transferred_to": ["42"],
+        "event_timestamp_ms": now,
+    });
+    deliver(&app, &transfer).await;
+
+    assert!(has_pro(&app, "42").await);
+}

@@ -160,14 +160,15 @@ impl Handled {
 }
 
 /// Dispatched once for each webhook event applied, after its transaction commits. Listen for it
-/// to send a receipt, unlock something, or refresh both users after a `TRANSFER`.
+/// to send a receipt or unlock something.
 #[derive(Clone, Debug, Event)]
 pub struct WebhookProcessed {
     /// The event.
     pub event: WebhookEvent,
     /// Your user id.
     pub user_id: UserId,
-    /// The entitlements the event touched, as stored afterwards.
+    /// The entitlements the event touched, as stored afterwards. For a `TRANSFER`, the previous
+    /// owners' entitlements it ended.
     pub entitlements: Vec<Entitlement>,
 }
 
@@ -431,6 +432,7 @@ impl RevenueCat {
                 });
             };
 
+            let at = event.event_timestamp_ms.unwrap_or(received_at);
             let mut keys = Vec::new();
             for entitlement in event.entitlements(default_entitlement) {
                 let change = Change {
@@ -446,9 +448,12 @@ impl RevenueCat {
                     active: !event.ends_access(),
                     event_type: &event.event_type,
                     event_id: Some(&event.id),
-                    at: event.event_timestamp_ms.unwrap_or(received_at),
+                    at,
                 };
                 keys.push(change.store(driver).await?);
+            }
+            if event.event_type == "TRANSFER" {
+                keys.extend(self.end_transferred(&user_id, event, at).await?);
             }
 
             row.update(values! { processed_at: now_ms() }).await?;
@@ -488,6 +493,39 @@ impl RevenueCat {
         }
 
         None
+    }
+
+    /// End what a `TRANSFER` took from the users it moved purchases away from: their entitlements
+    /// last heard of under one of the app user ids it names. The user it moved them to keeps
+    /// theirs.
+    async fn end_transferred(&self, to: &UserId, event: &WebhookEvent, at: i64) -> laravel::Result<Vec<String>> {
+        let mut keys = Vec::new();
+        let mut from_users: Vec<UserId> = Vec::new();
+        for id in &event.transferred_from {
+            if let Some(from) = self.users.find(&[AppUserId::new(id.as_str())]).await?
+                && from != *to
+                && !from_users.contains(&from)
+            {
+                from_users.push(from);
+            }
+        }
+        for from in &from_users {
+            keys.extend(
+                end(
+                    from.as_str(),
+                    |row| {
+                        row.app_user_id
+                            .as_deref()
+                            .is_some_and(|id| event.transferred_from.iter().any(|from| from == id))
+                    },
+                    event,
+                    at,
+                )
+                .await?,
+            );
+        }
+
+        Ok(keys)
     }
 
     /// Ask RevenueCat's REST API for a user's entitlements and store what it says, turning off
@@ -684,6 +722,40 @@ impl RevenueCat {
             .filter(|&entitlement| active.iter().any(|row| row.is(entitlement)))
             .collect())
     }
+}
+
+/// Turn off a user's active entitlements that `which` picks, unless they hold information newer
+/// than `at`, recording `event` as what ended them. Returns their keys.
+async fn end(
+    user_id: &str,
+    which: impl Fn(&Row) -> bool,
+    event: &WebhookEvent,
+    at: i64,
+) -> laravel::Result<Vec<String>> {
+    let rows: Vec<Row> = db::table(ENTITLEMENTS)
+        .filter(col("user_id").eq(user_id) & col("active").eq(true))
+        .lock_for_update()
+        .get()
+        .await?;
+    let ended: Vec<String> = rows
+        .into_iter()
+        .filter(|row| row.user_id == user_id && row.last_event_at <= at && which(row))
+        .map(|row| row.entitlement_key)
+        .collect();
+
+    if !ended.is_empty() {
+        db::table(ENTITLEMENTS)
+            .filter(col("entitlement_key").is_in(&ended))
+            .update(values! {
+                active: false,
+                last_event_type: event.event_type.as_str(),
+                last_event_id: event.id.as_str(),
+                last_event_at: at,
+            })
+            .await?;
+    }
+
+    Ok(ended)
 }
 
 /// Lock the row `row` matches for the rest of the transaction, running `insert` first when it is
