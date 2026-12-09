@@ -219,15 +219,20 @@ impl WebhookEvent {
         }
     }
 
-    /// The entitlements this event changes: the ones it names, or else `default`, or none for an
-    /// event type that changes no entitlement.
+    /// The entitlements this event changes: the ones it names, or none for an event type that
+    /// changes no entitlement. An event that names none gets `default` when the access it grants
+    /// expires or ends, and nothing otherwise.
     #[must_use]
     pub fn entitlements(&self, default: Option<&str>) -> Vec<String> {
         if !self.changes_entitlements() {
             return Vec::new();
         }
         if self.entitlement_ids.is_empty() {
-            return default.map(str::to_owned).into_iter().collect();
+            return default
+                .filter(|_| self.ends_access() || self.expires_at_ms().is_some())
+                .map(str::to_owned)
+                .into_iter()
+                .collect();
         }
 
         let mut entitlements: Vec<String> = Vec::new();
@@ -409,11 +414,24 @@ mod tests {
     #[test]
     fn falls_back_to_the_single_entitlement_and_then_the_default() {
         let single = event(json!({ "type": "INITIAL_PURCHASE", "entitlement_id": "pro" }));
-        let none = event(json!({ "type": "INITIAL_PURCHASE" }));
+        let none = event(json!({ "type": "INITIAL_PURCHASE", "expiration_at_ms": 1_767_600_000_000_i64 }));
 
         assert_eq!(single.entitlements(Some("basic")), ["pro"]);
         assert_eq!(none.entitlements(Some("basic")), ["basic"]);
         assert_eq!(none.entitlements(None), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_default_goes_only_to_events_that_expire_or_end() {
+        let consumable = event(json!({ "type": "NON_RENEWING_PURCHASE" }));
+        let grant = event(json!({ "type": "TEMPORARY_ENTITLEMENT_GRANT", "event_timestamp_ms": 1_000 }));
+        let expiration = event(json!({ "type": "EXPIRATION" }));
+        let refund = event(json!({ "type": "CANCELLATION" }));
+
+        assert_eq!(consumable.entitlements(Some("basic")), Vec::<String>::new());
+        assert_eq!(grant.entitlements(Some("basic")), ["basic"]);
+        assert_eq!(expiration.entitlements(Some("basic")), ["basic"]);
+        assert_eq!(refund.entitlements(Some("basic")), ["basic"]);
     }
 
     #[test]

@@ -229,12 +229,17 @@ async fn an_event_naming_no_entitlement_uses_the_default() {
         .create();
 
     app.scope(async || {
-        let mut event = purchase("e1", "INITIAL_PURCHASE", "42", now_ms(), None);
+        let now = now_ms();
+        let mut event = purchase("e1", "INITIAL_PURCHASE", "42", now, Some(now + 30 * DAY));
         event["entitlement_ids"] = Value::Null;
+        let mut consumable = purchase("e2", "NON_RENEWING_PURCHASE", "43", now, None);
+        consumable["entitlement_ids"] = Value::Null;
 
         deliver(&app, &event).await.assert_ok();
+        deliver(&app, &consumable).await.assert_ok();
 
         assert!(has_pro(&app, "42").await);
+        assert!(!has_pro(&app, "43").await);
     })
     .await;
 }

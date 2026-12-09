@@ -53,7 +53,7 @@ REVENUECAT_SECRET_KEY=sk_...
 | `REVENUECAT_WEBHOOK_PATH` | `/revenuecat/webhook` | Inside your `api` route group. |
 | `REVENUECAT_WEBHOOK_ROUTE` | `true` | `false` to serve the webhook from a route of your own with `handle_webhook`. |
 | `REVENUECAT_SECRET_KEY` | none | A secret API key, for `refresh`. |
-| `REVENUECAT_DEFAULT_ENTITLEMENT` | none | The entitlement for events that name none. |
+| `REVENUECAT_DEFAULT_ENTITLEMENT` | none | The entitlement for events that name none, if their access expires. A purchase that never expires (a consumable, say) gets nothing. |
 
 ## Your users
 
