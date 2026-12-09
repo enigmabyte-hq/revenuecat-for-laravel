@@ -9,8 +9,8 @@
 # Releases), the tag and the files are locked from then on, which is why the files go in while
 # the release is still a draft.
 #
-# To release: bump the version in Cargo.toml by pull request, run this workflow on main, approve
-# it, then publish the draft. If a run fails after the draft was created, delete the draft before
+# To release: bump the version in Cargo.toml by pull request, run "Mutation testing" on main,
+# run this workflow on main, approve it, then publish the draft. If a run fails after the draft was created, delete the draft before
 # running it again.
 #
 # It does not publish to crates.io. That is publish.yml, a separate step started by hand afterwards.
@@ -31,7 +31,27 @@ env:
     CARGO_INCREMENTAL: 0
 
 jobs:
+    # Mutation testing installs a third-party tool, so it never runs in this workflow. It runs in
+    # its own (mutants.yml), and this job only looks up whether it passed on the commit being
+    # released. Run "Mutation testing" on main from the Actions tab before this workflow.
+    mutation-tested:
+        runs-on: ubuntu-26.04
+        timeout-minutes: 5
+        permissions:
+            actions: read
+        steps:
+            - name: Require a passing mutation testing run on this commit
+              env:
+                  GH_TOKEN: ${{ github.token }}
+              run: |
+                  passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/mutants.yml/runs?head_sha=$GITHUB_SHA&status=success&per_page=1" --jq '.total_count')
+                  if [ "$passed" -lt 1 ]; then
+                      echo "::error::No passing Mutation testing run for $GITHUB_SHA. Run it from the Actions tab on this commit, then re-run this job."
+                      exit 1
+                  fi
+
     build:
+        needs: mutation-tested
         runs-on: ubuntu-26.04
         timeout-minutes: 30
         environment: release
