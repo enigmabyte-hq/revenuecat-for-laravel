@@ -273,13 +273,12 @@ impl Change<'_> {
         let key = self.key();
         let row = db::table(ENTITLEMENTS).filter(col("entitlement_key").eq(key.as_str()));
 
-        let inserted = claim(driver, &row, async || {
+        claim(driver, &row, async || {
             db::table(ENTITLEMENTS)
                 .insert_or_ignore(values! {
                     entitlement_key: key.as_str(),
                     user_id: self.user_id,
                     entitlement: self.entitlement,
-                    purchase: purchase(self.store, self.product_id).as_str(),
                     app_user_id: self.app_user_id,
                     product_id: self.product_id,
                     store: self.store,
@@ -295,10 +294,6 @@ impl Change<'_> {
                 .await
         })
         .await?;
-        if inserted {
-            return Ok(key);
-        }
-
         let stored: Option<i64> = row.clone().lock_for_update().value("last_event_at").await?;
         if stored.is_some_and(|stored| stored <= self.at) {
             row.update(values! {
@@ -486,7 +481,8 @@ impl RevenueCat {
         loop {
             let batch: Vec<Unapplied> = db::table(EVENTS)
                 .select(["id", "payload"])
-                .filter(col("processed_at").is_null() & col("id").gt(after))
+                .filter(col("processed_at").is_null())
+                .filter(col("id").gt(after))
                 .order_by(col("id"))
                 .limit(REPLAY_BATCH)
                 .get()
@@ -619,28 +615,26 @@ impl RevenueCat {
 }
 
 /// Lock the row `row` matches for the rest of the transaction, running `insert` first when it is
-/// missing. Returns whether this transaction inserted it.
+/// missing.
 ///
 /// On MySQL and MariaDB a locking statement on a missing key also locks the gap around it, and
 /// racing inserts into that gap deadlock, so look with a plain read first. An `insert_or_ignore`
 /// that met a row another transaction just inserted can still deadlock there; the retry then finds
-/// the row. SQLite can't turn a read lock into a write lock while another writer waits, so it
-/// writes first.
+/// the row. SQLite can't turn a read lock into a write lock while another writer waits, so there
+/// the transaction writes before it reads.
 async fn claim(
     driver: Driver,
     row: &db::Builder,
     insert: impl AsyncFnOnce() -> laravel::Result<u64>,
-) -> laravel::Result<bool> {
-    let present = if driver == Driver::Sqlite {
-        row.clone().update(values! { id: col("id") }).await? > 0
-    } else {
-        row.exists().await?
-    };
-    if !present && insert().await? == 1 {
-        return Ok(true);
+) -> laravel::Result<()> {
+    if driver == Driver::Sqlite {
+        row.clone().update(values! { id: col("id") }).await?;
+    }
+    if !row.exists().await? {
+        insert().await?;
     }
     row.clone().update(values! { id: col("id") }).await?;
-    Ok(false)
+    Ok(())
 }
 
 async fn rows_by_key(keys: &[String]) -> laravel::Result<Vec<Entitlement>> {
@@ -655,10 +649,6 @@ async fn rows_by_key(keys: &[String]) -> laravel::Result<Vec<Entitlement>> {
         .await?;
 
     rows.into_iter().map(Row::into_entitlement).collect()
-}
-
-fn purchase(store: Option<&str>, product_id: Option<&str>) -> String {
-    format!("{}:{}", store.unwrap_or("UNKNOWN"), product_id.unwrap_or(""))
 }
 
 fn entitlement_key(user_id: &str, store: Option<&str>, product_id: Option<&str>, entitlement: &str) -> String {
@@ -721,6 +711,104 @@ mod tests {
         assert_ne!(
             entitlement_key("1", None, None, "pro"),
             entitlement_key("2", None, None, "pro")
+        );
+    }
+
+    #[test]
+    fn debug_output_hides_the_secrets() {
+        let output = format!("{:?}", service(Some("Bearer hunter2")));
+
+        assert!(output.starts_with("RevenueCat { config: RevenueCatConfig {"));
+        assert!(output.contains("[redacted]"));
+        assert!(!output.contains("hunter2"));
+    }
+
+    #[test]
+    fn the_settings_in_use_are_the_ones_given() {
+        assert_eq!(
+            service(Some("Bearer s3cret")).config().webhook_authorization(),
+            Some("Bearer s3cret")
+        );
+    }
+
+    fn entitlement(active: bool, expires_at: Option<i64>) -> Entitlement {
+        let time = |millis| Timestamp::from_millisecond(millis).unwrap();
+        Entitlement {
+            user_id: "42".to_owned(),
+            entitlement: "pro".to_owned(),
+            product_id: None,
+            store: None,
+            environment: None,
+            period_type: None,
+            app_user_id: None,
+            purchased_at: None,
+            expires_at: expires_at.map(time),
+            active,
+            last_event_type: "RENEWAL".to_owned(),
+            last_event_id: None,
+            last_event_at: time(0),
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn access_ends_at_the_expiry(
+            expires in 0_i64..4_000_000_000_000,
+            offset in -1_000_000_i64..1_000_000,
+            active: bool,
+        ) {
+            let moment = Timestamp::from_millisecond(expires + offset).unwrap();
+
+            proptest::prop_assert_eq!(entitlement(active, Some(expires)).is_active_at(moment), active && offset < 0);
+            proptest::prop_assert_eq!(entitlement(active, None).is_active_at(moment), active);
+        }
+    }
+
+    #[test]
+    fn access_ends_at_the_exact_millisecond_of_expiry() {
+        let expires = 1_800_000_000_000;
+        let at = |millis| Timestamp::from_millisecond(millis).unwrap();
+
+        assert!(entitlement(true, Some(expires)).is_active_at(at(expires - 1)));
+        assert!(!entitlement(true, Some(expires)).is_active_at(at(expires)));
+    }
+
+    #[test]
+    fn replays_are_counted_by_outcome() {
+        let event_id = String::from("e");
+        let outcomes = [
+            Handled::Processed {
+                event_id: event_id.clone(),
+                user_id: "42".to_owned(),
+                entitlements: Vec::new(),
+            },
+            Handled::Ignored {
+                event_id: event_id.clone(),
+            },
+            Handled::Unsupported {
+                event_id: event_id.clone(),
+                api_version: None,
+            },
+            Handled::Duplicate { event_id },
+            Handled::Unauthorized,
+            Handled::Invalid(InvalidPayload::NotJson),
+        ];
+        let mut replayed = Replayed::default();
+        for (times, handled) in outcomes.iter().enumerate() {
+            for _ in 0..=times {
+                replayed.count(handled);
+            }
+        }
+
+        assert_eq!(
+            replayed,
+            Replayed {
+                processed: 1,
+                ignored: 2,
+                unsupported: 3,
+                duplicate: 4,
+                unreadable: 11
+            }
         );
     }
 }
