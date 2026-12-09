@@ -886,14 +886,21 @@ mod tests {
 
     #[test]
     fn the_header_must_match_exactly() {
-        let service = service(Some("Bearer s3cret"));
+        let service = service(Some(SECRET));
 
-        assert!(service.authorized(Some("Bearer s3cret")));
-        assert!(service.authorized(Some(" Bearer s3cret ")));
-        assert!(!service.authorized(Some("Bearer s3cre")));
-        assert!(!service.authorized(Some("bearer s3cret")));
+        assert!(service.authorized(Some(SECRET)));
+        assert!(service.authorized(Some(&format!(" {SECRET} "))));
+        assert!(!service.authorized(Some(&SECRET[..SECRET.len() - 1])));
+        assert!(!service.authorized(Some(&SECRET.to_lowercase())));
         assert!(!service.authorized(None));
     }
+
+    #[test]
+    fn a_short_header_is_never_authorized() {
+        assert!(!service(Some("Bearer s3cret")).authorized(Some("Bearer s3cret")));
+    }
+
+    const SECRET: &str = "Bearer 0123456789abcdef0123456789ABCDEF";
 
     #[test]
     fn nothing_is_authorized_without_a_configured_header() {
@@ -915,7 +922,7 @@ mod tests {
 
     #[test]
     fn debug_output_hides_the_secrets() {
-        let output = format!("{:?}", service(Some("Bearer hunter2")));
+        let output = format!("{:?}", service(Some("Bearer hunter2hunter2hunter2hunter2")));
 
         assert!(output.starts_with("RevenueCat { config: RevenueCatConfig {"));
         assert!(output.contains("[redacted]"));
@@ -924,10 +931,7 @@ mod tests {
 
     #[test]
     fn the_settings_in_use_are_the_ones_given() {
-        assert_eq!(
-            service(Some("Bearer s3cret")).config().webhook_authorization(),
-            Some("Bearer s3cret")
-        );
+        assert_eq!(service(Some(SECRET)).config().webhook_authorization(), Some(SECRET));
     }
 
     fn entitlement(active: bool, expires_at: Option<i64>) -> Entitlement {

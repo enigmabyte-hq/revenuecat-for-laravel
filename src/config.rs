@@ -9,8 +9,9 @@ use laravel::config::Section;
 /// Override any of them in `src/app.rs` with `config.section_mut::<RevenueCatConfig>()`.
 #[derive(Clone, PartialEq, Eq, Section)]
 pub struct RevenueCatConfig {
-    /// The exact `Authorization` header value you entered in RevenueCat's webhook settings.
-    /// Without it, every webhook delivery is refused.
+    /// The exact `Authorization` header value you entered in RevenueCat's webhook settings, at
+    /// least [`MIN_WEBHOOK_AUTHORIZATION`](Self::MIN_WEBHOOK_AUTHORIZATION) characters long. Without
+    /// it, every webhook delivery is refused. A shorter one stops the application from booting.
     #[env("REVENUECAT_WEBHOOK_AUTHORIZATION")]
     pub webhook_authorization: Option<String>,
 
@@ -54,8 +55,16 @@ pub struct RevenueCatConfig {
 }
 
 impl RevenueCatConfig {
+    /// The fewest characters `REVENUECAT_WEBHOOK_AUTHORIZATION` may have.
+    pub const MIN_WEBHOOK_AUTHORIZATION: usize = 32;
+
     pub(crate) fn webhook_authorization(&self) -> Option<&str> {
         present(self.webhook_authorization.as_deref())
+            .filter(|value| value.chars().count() >= Self::MIN_WEBHOOK_AUTHORIZATION)
+    }
+
+    pub(crate) fn weak_webhook_authorization(&self) -> bool {
+        present(self.webhook_authorization.as_deref()).is_some() && self.webhook_authorization().is_none()
     }
 
     /// The environments accepted when `REVENUECAT_ENVIRONMENTS` isn't set, for an application
@@ -126,6 +135,24 @@ mod tests {
         assert!(output.contains(r#"secret_key: Some("[redacted]")"#));
         assert!(output.contains(r#"api_url: "https://api.revenuecat.com""#));
         assert!(output.contains("transaction_attempts: 5"));
+    }
+
+    #[test]
+    fn a_short_authorization_counts_as_unset() {
+        let short = RevenueCatConfig {
+            webhook_authorization: Some(format!("{} ", "x".repeat(31))),
+            ..RevenueCatConfig::default()
+        };
+        let long = RevenueCatConfig {
+            webhook_authorization: Some("x".repeat(32)),
+            ..RevenueCatConfig::default()
+        };
+
+        assert_eq!(short.webhook_authorization(), None);
+        assert!(short.weak_webhook_authorization());
+        assert_eq!(long.webhook_authorization(), Some("x".repeat(32).as_str()));
+        assert!(!long.weak_webhook_authorization());
+        assert!(!RevenueCatConfig::default().weak_webhook_authorization());
     }
 
     #[test]

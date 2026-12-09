@@ -820,3 +820,16 @@ async fn a_replayed_event_without_a_time_counts_from_its_first_delivery(app: App
     assert_eq!(replayed.processed, 1);
     assert!(has_pro(&app, "42").await);
 }
+
+#[laravel::test]
+async fn a_short_webhook_authorization_stops_the_application_from_booting() {
+    let error = configure()
+        .with_envs([("REVENUECAT_WEBHOOK_AUTHORIZATION", "Bearer s3cret")])
+        .create()
+        .boot()
+        .await
+        .expect_err("booting should fail")
+        .to_string();
+
+    assert!(error.contains("at least 32 characters"), "{error}");
+}

@@ -38,17 +38,17 @@ Application::configure()
     })
 ```
 
-Then set the webhook in RevenueCat (Project settings, Integrations, Webhooks) to `https://your-app/api/revenuecat/webhook`, with an authorization header value of your choice, and put the same value in `.env`:
+Then set the webhook in RevenueCat (Project settings, Integrations, Webhooks) to `https://your-app/api/revenuecat/webhook`, with a random authorization header value of at least 32 characters (`openssl rand -hex 32` makes one), and put the same value in `.env`. A shorter value stops the application from booting.
 
 ```ini
-REVENUECAT_WEBHOOK_AUTHORIZATION="Bearer a-long-random-value"
+REVENUECAT_WEBHOOK_AUTHORIZATION="Bearer <the output of openssl rand -hex 32>"
 # Only needed to refresh users from RevenueCat's REST API:
 REVENUECAT_SECRET_KEY=sk_...
 ```
 
 | Variable | Default | |
 | --- | --- | --- |
-| `REVENUECAT_WEBHOOK_AUTHORIZATION` | none | The header RevenueCat sends. Without it every delivery is refused. |
+| `REVENUECAT_WEBHOOK_AUTHORIZATION` | none | The header RevenueCat sends, at least 32 characters. Without it every delivery is refused. |
 | `REVENUECAT_ENVIRONMENTS` | `PRODUCTION` in production, else `PRODUCTION,SANDBOX` | The store environments whose purchases grant access. Production follows `APP_ENV`. |
 | `REVENUECAT_WEBHOOK_PATH` | `/revenuecat/webhook` | Inside your `api` route group. |
 | `REVENUECAT_WEBHOOK_ROUTE` | `true` | `false` to serve the webhook from a route of your own with `handle_webhook`. |

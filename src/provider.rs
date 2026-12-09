@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use laravel::config::{Config, Env};
 use laravel::console::{Console, command};
-use laravel::container::{Inject, Registrar};
+use laravel::container::{Container, Inject, Registrar};
 use laravel::foundation::ServiceProvider;
 use laravel::prelude::*;
 
@@ -18,6 +18,9 @@ laravel::db::migrations!(fn migrations = "database/migrations");
 /// Registers the package: its settings, the [`RevenueCat`] service, the default [`Users`]
 /// binding, the `revenuecat_events` and `revenuecat_entitlements` migrations, the webhook route,
 /// and the `revenuecat:refresh` and `revenuecat:replay` commands.
+///
+/// Booting fails when `REVENUECAT_WEBHOOK_AUTHORIZATION` is set but shorter than
+/// [`RevenueCatConfig::MIN_WEBHOOK_AUTHORIZATION`].
 ///
 /// To map app user ids to your users your own way, bind your [`Users`] in `with_services`,
 /// which runs after the package's providers:
@@ -57,6 +60,24 @@ impl ServiceProvider for RevenueCatServiceProvider {
             app.routing().api(move |route| {
                 route.post(&path, webhook);
             });
+        }
+    }
+
+    fn boot(&self, app: &Container) -> impl Future<Output = laravel::Result<()>> + Send {
+        let weak = app.config().section::<RevenueCatConfig>().weak_webhook_authorization();
+
+        async move {
+            if weak {
+                return Err(laravel::abort_with(
+                    500,
+                    format!(
+                        "revenuecat-for-laravel: REVENUECAT_WEBHOOK_AUTHORIZATION must be at least {} characters. Generate one with `openssl rand -hex 32`.",
+                        RevenueCatConfig::MIN_WEBHOOK_AUTHORIZATION
+                    ),
+                ));
+            }
+
+            Ok(())
         }
     }
 }
