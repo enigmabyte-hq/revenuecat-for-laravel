@@ -227,33 +227,19 @@ impl Change<'_> {
     /// caller's transaction.
     async fn store(&self) -> laravel::Result<String> {
         let key = self.key();
-        let inserted = db::table(ENTITLEMENTS)
-            .insert_or_ignore(values! {
-                entitlement_key: key.as_str(),
-                user_id: self.user_id,
-                entitlement: self.entitlement,
-                purchase: purchase(self.store, self.product_id).as_str(),
-                app_user_id: self.app_user_id,
-                product_id: self.product_id,
-                store: self.store,
-                environment: self.environment,
-                period_type: self.period_type,
-                purchased_at: self.purchased_at,
-                expires_at: self.expires_at,
-                active: self.active,
-                last_event_type: self.event_type,
-                last_event_id: self.event_id,
-                last_event_at: self.at,
-            })
-            .await?;
+        let row = db::table(ENTITLEMENTS).filter(col("entitlement_key").eq(key.as_str()));
 
-        if inserted == 0 {
-            let row = db::table(ENTITLEMENTS).filter(col("entitlement_key").eq(key.as_str()));
-            let stored: Option<i64> = row.clone().lock_for_update().value("last_event_at").await?;
-
-            if stored.is_some_and(|stored| stored <= self.at) {
-                row.update(values! {
+        let mut stored = locked(&row, "last_event_at").await?;
+        if stored.is_none() {
+            let inserted = db::table(ENTITLEMENTS)
+                .insert_or_ignore(values! {
+                    entitlement_key: key.as_str(),
+                    user_id: self.user_id,
+                    entitlement: self.entitlement,
+                    purchase: purchase(self.store, self.product_id).as_str(),
                     app_user_id: self.app_user_id,
+                    product_id: self.product_id,
+                    store: self.store,
                     environment: self.environment,
                     period_type: self.period_type,
                     purchased_at: self.purchased_at,
@@ -264,7 +250,25 @@ impl Change<'_> {
                     last_event_at: self.at,
                 })
                 .await?;
+            if inserted == 1 {
+                return Ok(key);
             }
+            stored = locked(&row, "last_event_at").await?;
+        }
+
+        if stored.is_some_and(|stored| stored <= self.at) {
+            row.update(values! {
+                app_user_id: self.app_user_id,
+                environment: self.environment,
+                period_type: self.period_type,
+                purchased_at: self.purchased_at,
+                expires_at: self.expires_at,
+                active: self.active,
+                last_event_type: self.event_type,
+                last_event_id: self.event_id,
+                last_event_at: self.at,
+            })
+            .await?;
         }
 
         Ok(key)
@@ -323,21 +327,23 @@ impl RevenueCat {
         let default_entitlement = self.config.default_entitlement();
 
         db::transaction_with_attempts(self.config.transaction_attempts, async |_| {
-            db::table(EVENTS)
-                .insert_or_ignore(values! {
-                    event_key: event_key.as_str(),
-                    event_id: event.id.as_str(),
-                    type: event.event_type.as_str(),
-                    app_user_id: event.app_user_id.as_deref(),
-                    environment: event.environment.as_deref(),
-                    payload: payload.as_str(),
-                    received_at: received_at,
-                    processed_at: None::<i64>,
-                })
-                .await?;
-
             let row = db::table(EVENTS).filter(col("event_key").eq(event_key.as_str()));
-            let recorded: Option<EventRow> = row.clone().select(["processed_at"]).lock_for_update().first().await?;
+            let mut recorded: Option<EventRow> = locked_row(&row).await?;
+            if recorded.is_none() {
+                db::table(EVENTS)
+                    .insert_or_ignore(values! {
+                        event_key: event_key.as_str(),
+                        event_id: event.id.as_str(),
+                        type: event.event_type.as_str(),
+                        app_user_id: event.app_user_id.as_deref(),
+                        environment: event.environment.as_deref(),
+                        payload: payload.as_str(),
+                        received_at: received_at,
+                        processed_at: None::<i64>,
+                    })
+                    .await?;
+                recorded = locked_row(&row).await?;
+            }
             if recorded.is_some_and(|recorded| recorded.processed_at.is_some()) {
                 return Ok(Handled::Duplicate {
                     event_id: event.id.clone(),
@@ -527,6 +533,22 @@ impl RevenueCat {
             .iter()
             .any(|active| active.entitlement == entitlement))
     }
+}
+
+/// Lock a row for the rest of the transaction and read one column of it.
+///
+/// The no-op update takes the write lock straight away. Reading with a shared lock first, or
+/// after `insert_or_ignore` met the row, would leave two racing transactions each holding a shared
+/// lock and waiting for the other to let go of it, which MySQL and MariaDB end as a deadlock; and
+/// SQLite can't upgrade a read lock while another writer waits.
+async fn locked(row: &db::Builder, column: &str) -> laravel::Result<Option<i64>> {
+    row.clone().update(values! { id: col("id") }).await?;
+    row.clone().lock_for_update().value(column).await
+}
+
+async fn locked_row(row: &db::Builder) -> laravel::Result<Option<EventRow>> {
+    row.clone().update(values! { id: col("id") }).await?;
+    row.clone().select(["processed_at"]).lock_for_update().first().await
 }
 
 async fn rows_by_key(keys: &[String]) -> laravel::Result<Vec<Entitlement>> {
