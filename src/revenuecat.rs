@@ -492,6 +492,16 @@ impl RevenueCat {
         let received_at = now_ms();
         let payload = event.body().to_string();
         let default_entitlement = self.config.default_entitlement();
+        // Your users are asked before the transaction opens, so a lookup never runs while the
+        // event's row is locked, and runs once however often the transaction is tried.
+        let to = self.users.find(&event.app_user_ids()).await?;
+        let previous_owners = self.previous_owners(to.as_ref(), event).await?;
+        // A transfer to a customer who isn't a user is still about the users it moved
+        // purchases away from.
+        let user_id = to.or_else(|| previous_owners.first().cloned());
+        if let Some(user_id) = &user_id {
+            storable([("user id", Some(user_id.as_str()), lengths::ID)])?;
+        }
 
         db::transaction_with_attempts(self.config.transaction_attempts, async |tx| {
             let driver = tx.driver();
@@ -536,16 +546,11 @@ impl RevenueCat {
                 Err(left) => return Ok(left),
             };
 
-            let to = self.users.find(&event.app_user_ids()).await?;
-            let previous_owners = self.previous_owners(to.as_ref(), event).await?;
-            // A transfer to a customer who isn't a user is still about the users it moved
-            // purchases away from.
-            let Some(user_id) = to.or_else(|| previous_owners.first().cloned()) else {
+            let Some(user_id) = user_id.clone() else {
                 return Ok(Handled::Ignored {
                     event_id: event.id.clone(),
                 });
             };
-            storable([("user id", Some(user_id.as_str()), lengths::ID)])?;
 
             let mut keys = Vec::new();
             let named = access.map_or_else(Vec::new, |access| {

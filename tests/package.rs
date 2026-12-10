@@ -1443,3 +1443,44 @@ async fn a_default_entitlement_that_does_not_fit_stops_the_application_from_boot
 
     assert!(error.contains("REVENUECAT_DEFAULT_ENTITLEMENT"), "{error}");
 }
+
+/// Counts the events recorded at the moment it is asked who a customer is.
+struct CountsRecordedEvents;
+
+static RECORDED_WHEN_ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+impl Users for CountsRecordedEvents {
+    fn find<'a>(&'a self, app_user_ids: &'a [AppUserId]) -> UsersFuture<'a, Option<UserId>> {
+        Box::pin(async move {
+            let recorded = db::table("revenuecat_events").count().await?;
+            RECORDED_WHEN_ASKED.store(recorded, std::sync::atomic::Ordering::SeqCst);
+
+            Ok(app_user_ids.first().map(|id| UserId::new(id.as_str())))
+        })
+    }
+
+    fn app_user_id<'a>(&'a self, user_id: &'a UserId) -> UsersFuture<'a, AppUserId> {
+        Box::pin(async move { Ok(AppUserId::new(user_id.as_str())) })
+    }
+}
+
+fn with_users_that_count_events() -> Application {
+    configure_with(CountsRecordedEvents).create()
+}
+
+#[laravel::test(app = with_users_that_count_events)]
+async fn your_users_are_asked_before_the_event_is_recorded(app: Application) {
+    let now = now_ms();
+
+    deliver(
+        &app,
+        &purchase("e1", "INITIAL_PURCHASE", "42", now, Some(now + 30 * DAY)),
+    )
+    .await
+    .assert_ok()
+    .assert_json_path("status", "processed");
+
+    assert_eq!(RECORDED_WHEN_ASKED.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(count("revenuecat_events").await, 1);
+    assert!(has_pro(&app, "42").await);
+}
