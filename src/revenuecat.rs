@@ -347,6 +347,11 @@ pub struct Replayed {
     pub duplicate: u64,
     /// Stored bodies that couldn't be read as events.
     pub unreadable: u64,
+    /// Events applied earlier whose listeners hadn't finished, and have now.
+    pub notified: u64,
+    /// Events whose listeners failed during this replay. Their errors are reported, and the next
+    /// replay tries them again.
+    pub unnotified: u64,
 }
 
 impl Replayed {
@@ -389,6 +394,13 @@ struct OwnedEvent {
 struct Unapplied {
     id: i64,
     payload: String,
+}
+
+#[derive(db::FromRow)]
+struct Unnotified {
+    id: i64,
+    payload: String,
+    user_id: Option<String>,
 }
 
 #[derive(db::FromRow)]
@@ -593,7 +605,7 @@ impl RevenueCat {
     async fn apply(&self, event: &WebhookEvent, replayed: bool) -> laravel::Result<Handled> {
         let event_key = crate::hex(&Sha256::digest(event.id.as_bytes()));
         let received_at = now_ms();
-        let payload = event.body().to_string();
+        let payload = self.stored_body(event).to_string();
         let default_entitlement = self.config.default_entitlement();
         // Your users are asked before the transaction opens, so a lookup never runs while the
         // event's row is locked, and runs once however often the transaction is tried.
@@ -684,14 +696,13 @@ impl RevenueCat {
                 .await?;
             let entitlements = rows_by_key(&keys).await?;
 
-            WebhookProcessed {
+            let processed = WebhookProcessed {
                 event: event.clone(),
                 user_id: user_id.clone(),
                 entitlements: entitlements.clone(),
                 replayed,
-            }
-            .dispatch()
-            .await?;
+            };
+            announce(processed, event_key.clone()).await?;
 
             Ok(Handled::Processed {
                 event_id: event.id.clone(),
@@ -700,6 +711,20 @@ impl RevenueCat {
             })
         })
         .await
+    }
+
+    /// The body to record for an event: the one it came in, without its subscriber attributes
+    /// unless those are kept, and with the id the event goes by, so a replay reads the same one.
+    fn stored_body(&self, event: &WebhookEvent) -> Value {
+        let mut body = event.body();
+        if let Some(Value::Object(recorded)) = body.get_mut("event") {
+            if !self.config.keep_subscriber_attributes {
+                recorded.remove("subscriber_attributes");
+            }
+            recorded.insert("id".to_owned(), Value::from(event.id.as_str()));
+        }
+
+        body
     }
 
     /// The access an event gives its purchase (`None` when it isn't about entitlements), or why
@@ -869,6 +894,9 @@ impl RevenueCat {
     /// [`WebhookProcessed::replayed`] set.
     pub async fn replay(&self) -> laravel::Result<Replayed> {
         let mut replayed = Replayed::default();
+        // First the events applied before this replay whose listeners haven't finished, so an
+        // event applied below isn't tried twice in one run.
+        self.notify_again(&mut replayed).await?;
         let mut after = 0_i64;
 
         loop {
@@ -884,14 +912,92 @@ impl RevenueCat {
             after = last.id;
 
             for unapplied in batch {
-                match WebhookEvent::from_body(unapplied.payload.as_bytes()) {
-                    Ok(event) => replayed.count(&self.apply(&event, true).await?),
-                    Err(_) => replayed.unreadable = replayed.unreadable.saturating_add(1),
+                let Ok(event) = WebhookEvent::from_body(unapplied.payload.as_bytes()) else {
+                    replayed.unreadable = replayed.unreadable.saturating_add(1);
+                    continue;
+                };
+                match self.apply(&event, true).await {
+                    Ok(handled) => replayed.count(&handled),
+                    // The event is applied and a listener failed: the next replay notifies again.
+                    Err(error) if error.downcast_ref::<db::AfterCommitError>().is_some() => {
+                        laravel::report(error);
+                        replayed.processed = replayed.processed.saturating_add(1);
+                        replayed.unnotified = replayed.unnotified.saturating_add(1);
+                    }
+                    Err(error) => return Err(error),
                 }
             }
         }
 
         Ok(replayed)
+    }
+
+    /// Dispatch [`WebhookProcessed`] for each applied event whose listeners haven't finished: one
+    /// of them failed, or the application stopped first. A listener that finished before the
+    /// failure hears the event again.
+    async fn notify_again(&self, replayed: &mut Replayed) -> laravel::Result<()> {
+        let mut after = 0_i64;
+
+        loop {
+            let batch: Vec<Unnotified> = db::table(EVENTS)
+                .select(["id", "payload", "user_id"])
+                .filter(col("processed_at").is_not_null() & col("notified_at").is_null())
+                .filter(col("id").gt(after))
+                .order_by(col("id"))
+                .limit(REPLAY_BATCH)
+                .get()
+                .await?;
+            let Some(last) = batch.last() else { break };
+            after = last.id;
+
+            for unnotified in batch {
+                let row = db::table(EVENTS).filter(col("id").eq(unnotified.id));
+                let (Ok(event), Some(user_id)) = (
+                    WebhookEvent::from_body(unnotified.payload.as_bytes()),
+                    unnotified.user_id.map(UserId::new),
+                ) else {
+                    // Nothing to tell listeners about.
+                    row.update(values! { notified_at: now_ms() }).await?;
+                    continue;
+                };
+                let entitlements = self.entitlements_of(&user_id, &event).await?;
+                let dispatched = WebhookProcessed {
+                    event,
+                    user_id,
+                    entitlements,
+                    replayed: true,
+                }
+                .dispatch()
+                .await;
+
+                match dispatched {
+                    Ok(()) => {
+                        row.update(values! { notified_at: now_ms() }).await?;
+                        replayed.notified = replayed.notified.saturating_add(1);
+                    }
+                    Err(error) => {
+                        laravel::report(error);
+                        replayed.unnotified = replayed.unnotified.saturating_add(1);
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// A user's entitlements an event applied earlier is about, as stored now: the ones of its
+    /// purchase, and any it was the last to change.
+    async fn entitlements_of(&self, user: &UserId, event: &WebhookEvent) -> laravel::Result<Vec<Entitlement>> {
+        let mut entitlements = self.entitlements(user).await?;
+        entitlements.retain(|entitlement| {
+            entitlement.last_event_id.as_deref() == Some(event.id.as_str())
+                || (event.changes_entitlements()
+                    && entitlement.product_id == event.product_id
+                    && entitlement.store == event.store)
+        });
+
+        Ok(entitlements)
     }
 
     /// Delete recorded events that arrived more than `days` days ago and still aren't applied:
@@ -1089,6 +1195,22 @@ impl RevenueCat {
             .filter(|&entitlement| active.iter().any(|row| row.is(entitlement)))
             .collect())
     }
+}
+
+/// Dispatch the event for a webhook event applied in the current transaction, and note that its
+/// listeners finished. Listeners wait for the commit and the note waits behind them, so the event
+/// counts as notified only once they have all finished.
+async fn announce(processed: WebhookProcessed, event_key: String) -> laravel::Result<()> {
+    processed.dispatch().await?;
+
+    db::after_commit(move || async move {
+        db::table(EVENTS)
+            .filter(col("event_key").eq(event_key.as_str()))
+            .update(values! { notified_at: now_ms() })
+            .await
+            .map(|_| ())
+    })
+    .await
 }
 
 /// Turn off a user's active entitlements that `which` picks, unless they hold information newer
@@ -1429,6 +1551,8 @@ mod tests {
         assert_eq!(
             replayed,
             Replayed {
+                notified: 0,
+                unnotified: 0,
                 processed: 1,
                 ignored: 2,
                 unsupported: 3,

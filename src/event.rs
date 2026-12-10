@@ -264,7 +264,9 @@ pub struct WebhookEvent {
     pub event_timestamp_ms: Option<i64>,
     /// The body's `api_version`, if it had one.
     pub api_version: Option<String>,
-    /// The event object exactly as received.
+    /// The event object exactly as received. It is left out when the event is serialized, as
+    /// its subscriber attributes are.
+    #[serde(skip)]
     pub raw: Value,
 }
 
@@ -798,6 +800,21 @@ mod tests {
             grant.access(1_000, true),
             Ok(Some(Access::Until(1_000 + TEMPORARY_GRANT_MS)))
         );
+    }
+
+    #[test]
+    fn a_serialized_event_leaves_out_the_raw_event() {
+        let event = event(json!({
+            "type": "RENEWAL",
+            "product_id": "pro_monthly",
+            "subscriber_attributes": { "$email": { "value": "someone@example.com" } },
+        }));
+        let serialized = serde_json::to_value(&event).unwrap();
+
+        assert_eq!(serialized["event_type"], "RENEWAL");
+        assert_eq!(serialized["product_id"], "pro_monthly");
+        assert_eq!(serialized.get("raw"), None);
+        assert!(!serialized.to_string().contains("someone@example.com"));
     }
 
     #[test]

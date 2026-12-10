@@ -1652,3 +1652,223 @@ async fn only_the_ids_the_check_accepts_are_users(app: Application) {
     assert!(!has_pro(&app, "ghost").await);
     assert_eq!(count("revenuecat_entitlements").await, 1);
 }
+
+static LISTENER_FAILS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HEARD: std::sync::Mutex<Vec<(String, String, bool, usize)>> = std::sync::Mutex::new(Vec::new());
+
+/// An application whose listener fails while `LISTENER_FAILS` is set, and otherwise notes what it
+/// heard: the event's id, the user, whether it was replayed, and how many entitlements came along.
+fn with_a_listener_that_can_fail() -> Application {
+    LISTENER_FAILS.store(false, std::sync::atomic::Ordering::SeqCst);
+    HEARD.lock().unwrap().clear();
+
+    configure()
+        .with_events(|events, _config| {
+            events.listen(async |event: event::Event<WebhookProcessed>| -> laravel::Result<()> {
+                if LISTENER_FAILS.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(laravel::abort_with(500, "the listener failed"));
+                }
+                HEARD.lock().unwrap().push((
+                    event.event.id.clone(),
+                    event.user_id.to_string(),
+                    event.replayed,
+                    event.entitlements.len(),
+                ));
+                Ok(())
+            });
+        })
+        .create()
+}
+
+#[laravel::test(app = with_a_listener_that_can_fail)]
+async fn a_replay_notifies_listeners_that_failed_when_the_event_was_applied(app: Application) {
+    let now = now_ms();
+    let revenuecat = app.resolve::<RevenueCat>().await;
+    deliver(&app, &purchase("e1", "INITIAL_PURCHASE", "42", now, Some(FAR)))
+        .await
+        .assert_ok();
+    LISTENER_FAILS.store(true, std::sync::atomic::Ordering::SeqCst);
+    deliver(&app, &purchase("e2", "RENEWAL", "42", now + 1, Some(FAR + 1)))
+        .await
+        .assert_status(500);
+
+    // The event is applied all the same, and RevenueCat's retry is a duplicate.
+    assert!(has_pro(&app, "42").await);
+    deliver(&app, &purchase("e2", "RENEWAL", "42", now + 1, Some(FAR + 1)))
+        .await
+        .assert_ok()
+        .assert_json_path("status", "duplicate");
+
+    let failing = revenuecat.replay().await.unwrap();
+    assert_eq!((failing.notified, failing.unnotified, failing.processed), (0, 1, 0));
+    assert_eq!(HEARD.lock().unwrap().len(), 1);
+
+    LISTENER_FAILS.store(false, std::sync::atomic::Ordering::SeqCst);
+    let replayed = revenuecat.replay().await.unwrap();
+    assert_eq!((replayed.notified, replayed.unnotified), (1, 0));
+    assert_eq!(
+        *HEARD.lock().unwrap(),
+        [
+            ("e1".to_owned(), "42".to_owned(), false, 1),
+            ("e2".to_owned(), "42".to_owned(), true, 1)
+        ]
+    );
+
+    let again = revenuecat.replay().await.unwrap();
+    assert_eq!((again.notified, again.unnotified), (0, 0));
+    assert_eq!(HEARD.lock().unwrap().len(), 2);
+}
+
+async fn stored_payload(event_id: &str) -> Value {
+    #[derive(db::FromRow)]
+    struct Stored {
+        payload: String,
+    }
+
+    let stored: Stored = db::table("revenuecat_events")
+        .select(["payload"])
+        .filter(db::col("event_id").eq(event_id))
+        .first()
+        .await
+        .unwrap()
+        .unwrap();
+
+    serde_json::from_str(&stored.payload).unwrap()
+}
+
+fn with_attributes(mut event: Value) -> Value {
+    event["subscriber_attributes"] = json!({ "$email": { "value": "someone@example.com", "updated_at_ms": 1 } });
+    event
+}
+
+#[laravel::test(app = create)]
+async fn subscriber_attributes_are_not_stored_with_the_event(app: Application) {
+    let events = event::fake();
+    let event = with_attributes(purchase("e1", "INITIAL_PURCHASE", "42", now_ms(), Some(FAR)));
+
+    deliver(&app, &event).await.assert_ok();
+
+    let stored = stored_payload("e1").await;
+    assert_eq!(stored["event"].get("subscriber_attributes"), None);
+    assert_eq!(stored["event"]["product_id"], "pro_monthly");
+    assert_eq!(stored["api_version"], "1.0");
+    // Listeners still get them with the delivery.
+    events.assert_dispatched_where::<WebhookProcessed>(|processed| {
+        processed.event.raw["subscriber_attributes"]["$email"]["value"] == "someone@example.com"
+    });
+}
+
+#[laravel::test]
+async fn subscriber_attributes_are_stored_where_they_are_kept() {
+    let app = configure()
+        .with_envs([("REVENUECAT_KEEP_SUBSCRIBER_ATTRIBUTES", "true")])
+        .create();
+
+    app.scope(async || {
+        let event = with_attributes(purchase("e1", "INITIAL_PURCHASE", "42", now_ms(), Some(FAR)));
+        deliver(&app, &event).await.assert_ok();
+
+        let stored = stored_payload("e1").await;
+        assert_eq!(
+            stored["event"]["subscriber_attributes"]["$email"]["value"],
+            "someone@example.com"
+        );
+    })
+    .await;
+}
+
+static LATE_WITHOUT_AN_ID_SIGNED_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn with_a_sign_up_still_to_come() -> Application {
+    configure_with(revenuecat_for_laravel::AppUserIdIsUserId::when(|_| {
+        Box::pin(async { Ok(LATE_WITHOUT_AN_ID_SIGNED_UP.load(std::sync::atomic::Ordering::SeqCst)) })
+    }))
+    .create()
+}
+
+#[laravel::test(app = with_a_sign_up_still_to_come)]
+async fn an_event_without_an_id_is_replayed_as_the_same_event(app: Application) {
+    let mut event = with_attributes(purchase("", "INITIAL_PURCHASE", "late", now_ms(), Some(FAR)));
+    event.as_object_mut().unwrap().remove("id");
+    deliver(&app, &event).await.assert_json_path("status", "ignored");
+
+    LATE_WITHOUT_AN_ID_SIGNED_UP.store(true, std::sync::atomic::Ordering::SeqCst);
+    let replayed = app.resolve::<RevenueCat>().await.replay().await.unwrap();
+
+    assert_eq!(replayed.processed, 1);
+    assert_eq!(count("revenuecat_events").await, 1);
+    assert!(has_pro(&app, "late").await);
+    // A repeat of the delivery is still the same event.
+    deliver(&app, &event).await.assert_json_path("status", "duplicate");
+    assert_eq!(count("revenuecat_events").await, 1);
+}
+
+#[laravel::test(app = create)]
+async fn pruning_deletes_events_left_unapplied_for_ninety_days_unless_told_to_keep_them(app: Application) {
+    let now = now_ms();
+    deliver(&app, &purchase("old", "RENEWAL", "$RCAnonymousID:x", now, Some(FAR))).await;
+    deliver(&app, &purchase("recent", "RENEWAL", "$RCAnonymousID:y", now, Some(FAR))).await;
+    db::table("revenuecat_events")
+        .filter(db::col("event_id").eq("old"))
+        .update(db::values! { received_at: now - 91 * DAY })
+        .await
+        .unwrap();
+
+    app.command("revenuecat:prune --keep-unapplied")
+        .await
+        .assert_successful()
+        .assert_error_output_contains("Deleted 0 webhook events applied more than 90 days ago.");
+    assert_eq!(count("revenuecat_events").await, 2);
+
+    app.command("revenuecat:prune")
+        .await
+        .assert_successful()
+        .assert_error_output_contains("Deleted 1 webhook events left unapplied for more than 90 days.");
+    assert_eq!(count("revenuecat_events").await, 1);
+}
+
+#[laravel::test(app = create)]
+async fn pruning_is_scheduled_daily(app: Application) {
+    app.command("schedule:list -v")
+        .await
+        .assert_successful()
+        .assert_output_contains("revenuecat:prune");
+}
+
+#[laravel::test]
+async fn pruning_is_not_scheduled_where_it_is_turned_off() {
+    let app = configure().with_envs([("REVENUECAT_PRUNE", "false")]).create();
+
+    app.scope(async || {
+        app.command("schedule:list -v")
+            .await
+            .assert_successful()
+            .assert_output_missing("revenuecat:prune");
+    })
+    .await;
+}
+
+#[laravel::test(app = create)]
+async fn a_replay_notifies_no_one_of_an_applied_event_it_has_no_user_for(app: Application) {
+    let events = event::fake();
+    deliver(&app, &purchase("e1", "INITIAL_PURCHASE", "42", now_ms(), Some(FAR))).await;
+    events.assert_dispatched_times::<WebhookProcessed>(1);
+    db::table("revenuecat_events")
+        .update(db::values! { notified_at: None::<i64>, user_id: None::<String> })
+        .await
+        .unwrap();
+    let revenuecat = app.resolve::<RevenueCat>().await;
+
+    let replayed = revenuecat.replay().await.unwrap();
+
+    assert_eq!((replayed.notified, replayed.unnotified), (0, 0));
+    events.assert_dispatched_times::<WebhookProcessed>(1);
+    assert_eq!(
+        db::table("revenuecat_events")
+            .filter(db::col("notified_at").is_null())
+            .count()
+            .await
+            .unwrap(),
+        0
+    );
+}

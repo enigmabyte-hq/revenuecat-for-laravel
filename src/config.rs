@@ -11,6 +11,8 @@ use crate::names::Environment;
 /// Override any of them in `src/app.rs` with `config.section_mut::<RevenueCatConfig>()`.
 #[non_exhaustive]
 #[derive(Clone, PartialEq, Eq, Section)]
+// Each is a setting of its own, read from its own environment variable.
+#[allow(clippy::struct_excessive_bools)]
 pub struct RevenueCatConfig {
     /// The exact `Authorization` header value you entered in RevenueCat's webhook settings, at
     /// least [`MIN_WEBHOOK_AUTHORIZATION`](Self::MIN_WEBHOOK_AUTHORIZATION) characters long. Without
@@ -55,6 +57,16 @@ pub struct RevenueCatConfig {
     /// a store retries a failed renewal. Turned off, access ends at the expiry.
     #[env("REVENUECAT_GRACE_PERIODS", default = true)]
     pub grace_periods: bool,
+
+    /// Whether recorded events keep the `subscriber_attributes` RevenueCat sends with them, which
+    /// can hold email addresses, phone numbers and device ids. Listeners get them with the
+    /// delivery either way; an event `revenuecat:replay` applies later has them only when kept.
+    #[env("REVENUECAT_KEEP_SUBSCRIBER_ATTRIBUTES", default = false)]
+    pub keep_subscriber_attributes: bool,
+
+    /// Whether the provider schedules `revenuecat:prune` daily.
+    #[env("REVENUECAT_PRUNE", default = true)]
+    pub prune: bool,
 
     /// How many times to try a webhook or refresh when the database picks it as a deadlock
     /// victim, or (MariaDB 11.6 and later) a row it waited for changed under it.
@@ -179,6 +191,8 @@ impl fmt::Debug for RevenueCatConfig {
             .field("default_entitlement", &self.default_entitlement)
             .field("environments", &self.environments)
             .field("grace_periods", &self.grace_periods)
+            .field("keep_subscriber_attributes", &self.keep_subscriber_attributes)
+            .field("prune", &self.prune)
             .field("transaction_attempts", &self.transaction_attempts)
             .finish()
     }

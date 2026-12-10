@@ -78,6 +78,10 @@ impl ServiceProvider for RevenueCatServiceProvider {
             Ok(RevenueCat::with_shared_users(config, users))
         });
 
+        if app.config().section::<RevenueCatConfig>().prune {
+            app.schedule().command("revenuecat:prune").daily();
+        }
+
         let config = app.config().section::<RevenueCatConfig>();
         if config.webhook_route {
             let path = config.webhook_path.trim().to_owned();
@@ -141,8 +145,10 @@ pub async fn replay(console: &mut Console, revenuecat: Inject<RevenueCat>) -> la
     let replayed = revenuecat.replay().await?;
 
     console.info(format!(
-        "Applied {} events. Still unapplied: {} for unknown customers, {} from other environments, {} in an unsupported format, {} without an expiry, {} unreadable.",
+        "Applied {} events. Notified listeners of {} events applied earlier, {} still to notify. Still unapplied: {} for unknown customers, {} from other environments, {} in an unsupported format, {} without an expiry, {} unreadable.",
         replayed.processed,
+        replayed.notified,
+        replayed.unnotified,
         replayed.ignored,
         replayed.other_environment,
         replayed.unsupported,
@@ -153,8 +159,8 @@ pub async fn replay(console: &mut Console, revenuecat: Inject<RevenueCat>) -> la
     Ok(())
 }
 
-/// Delete recorded webhook events applied more than `--days` days ago. Events not applied yet are
-/// kept for `revenuecat:replay`, unless `--unapplied-days` says how long to keep those.
+/// Delete recorded webhook events applied more than `--days` days ago, and those left unapplied
+/// for more than `--unapplied-days` days, which `revenuecat:replay` can't apply afterwards.
 #[command("revenuecat:prune")]
 pub async fn prune(
     console: &mut Console,
@@ -162,19 +168,22 @@ pub async fn prune(
     /// Keep events applied within this many days.
     #[arg(long, default_value_t = 90)]
     days: u32,
-    /// Also delete events left unapplied for more than this many days.
+    /// Keep events left unapplied for up to this many days.
+    #[arg(long, default_value_t = 90)]
+    unapplied_days: u32,
+    /// Keep every event that hasn't been applied, however old.
     #[arg(long)]
-    unapplied_days: Option<u32>,
+    keep_unapplied: bool,
 ) -> laravel::Result<()> {
     let deleted = revenuecat.prune(days).await?;
     console.info(format!(
         "Deleted {deleted} webhook events applied more than {days} days ago."
     ));
 
-    if let Some(days) = unapplied_days {
-        let deleted = revenuecat.prune_unapplied(days).await?;
+    if !keep_unapplied {
+        let deleted = revenuecat.prune_unapplied(unapplied_days).await?;
         console.info(format!(
-            "Deleted {deleted} webhook events left unapplied for more than {days} days."
+            "Deleted {deleted} webhook events left unapplied for more than {unapplied_days} days."
         ));
     }
 
