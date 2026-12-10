@@ -6,15 +6,15 @@
 
 mod common;
 
-use common::{AUTHORIZATION, Access, body, configure, configure_with, create, now_ms, user};
+use common::{AUTHORIZATION, Access, applied_minutes_ago, body, configure, configure_with, create, now_ms, user};
 use laravel::db;
 use laravel::event;
 use laravel::http::client;
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use revenuecat_for_laravel::{
-    AppUserId, EventType, Handled, InvalidPayload, Replayed, RevenueCat, Store, UserId, Users, UsersFuture,
-    WebhookProcessed,
+    AppUserId, Environment, EventType, Handled, InvalidPayload, MAX_EARLY_MS, Replayed, RevenueCat, Store, Subscriber,
+    SubscriberEntitlement, UserId, Users, UsersFuture, Verified, WebhookEvent, WebhookProcessed,
 };
 use serde_json::{Value, json};
 
@@ -1413,15 +1413,16 @@ fn with_quadrupled_users() -> Application {
 }
 
 #[laravel::test(app = with_quadrupled_users)]
-async fn a_user_id_that_does_not_fit_fails_the_delivery_and_stores_nothing(app: Application) {
+async fn an_event_for_a_user_id_that_does_not_fit_is_recorded_but_not_applied(app: Application) {
     let now = now_ms();
     deliver(
         &app,
         &purchase("e1", "INITIAL_PURCHASE", &"u".repeat(64), now, Some(FAR)),
     )
     .await
-    .assert_status(500);
-    assert_eq!(count("revenuecat_events").await, 0);
+    .assert_ok()
+    .assert_json_path("status", "ignored");
+    assert_eq!(count("revenuecat_events").await, 1);
     assert_eq!(count("revenuecat_entitlements").await, 0);
 
     let fits = "u".repeat(63);
@@ -1430,6 +1431,22 @@ async fn a_user_id_that_does_not_fit_fails_the_delivery_and_stores_nothing(app: 
         .assert_json_path("status", "processed");
     let revenuecat = app.resolve::<RevenueCat>().await;
     assert_eq!(revenuecat.entitlements(&user(&fits.repeat(4))).await.unwrap().len(), 1);
+
+    // A transfer away from such a user is about no user either.
+    let mut transfer = purchase("e3", "TRANSFER", "$RCAnonymousID:x", now, None);
+    transfer["original_app_user_id"] = json!(null);
+    transfer["aliases"] = json!([]);
+    transfer["transferred_to"] = json!(["$RCAnonymousID:x"]);
+    transfer["transferred_from"] = json!(["v".repeat(64)]);
+    assert!(matches!(
+        revenuecat
+            .process(&Verified::trusted(
+                WebhookEvent::from_body(body(&transfer).as_bytes()).unwrap()
+            ))
+            .await
+            .unwrap(),
+        Handled::Processed { .. } | Handled::Ignored { .. }
+    ));
 
     let error = revenuecat
         .apply_subscriber(
@@ -1441,6 +1458,224 @@ async fn a_user_id_that_does_not_fit_fails_the_delivery_and_stores_nothing(app: 
         .unwrap_err()
         .to_string();
     assert!(error.contains("longer than 255 characters"), "{error}");
+}
+
+/// Takes every customer for a user whose id ends in a NUL character.
+struct NulEnded;
+
+impl Users for NulEnded {
+    fn find<'a>(&'a self, app_user_ids: &'a [AppUserId]) -> UsersFuture<'a, Option<UserId>> {
+        Box::pin(async move { Ok(app_user_ids.first().map(|id| UserId::new(format!("{id}\0")))) })
+    }
+
+    fn app_user_id<'a>(&'a self, user_id: &'a UserId) -> UsersFuture<'a, AppUserId> {
+        Box::pin(async move { Ok(AppUserId::new(user_id.as_str())) })
+    }
+}
+
+fn with_nul_ended_users() -> Application {
+    configure_with(NulEnded).create()
+}
+
+#[laravel::test(app = with_nul_ended_users)]
+async fn an_event_for_a_user_id_with_a_nul_character_is_recorded_but_not_applied(app: Application) {
+    deliver(&app, &purchase("e1", "INITIAL_PURCHASE", "42", now_ms(), Some(FAR)))
+        .await
+        .assert_ok()
+        .assert_json_path("status", "ignored");
+
+    assert_eq!(count("revenuecat_events").await, 1);
+    assert_eq!(count("revenuecat_entitlements").await, 0);
+}
+
+#[laravel::test(app = create)]
+async fn an_event_with_a_nul_character_in_a_stored_value_is_refused_and_nothing_is_stored(app: Application) {
+    let now = now_ms();
+    let mut cases = Vec::new();
+    for field in [
+        "id",
+        "type",
+        "app_user_id",
+        "product_id",
+        "store",
+        "environment",
+        "period_type",
+    ] {
+        let mut event = purchase("e1", "INITIAL_PURCHASE", "42", now, Some(FAR));
+        event[field] = json!("A\u{0}B");
+        cases.push(body(&event));
+    }
+    let mut entitlement = purchase("e1", "INITIAL_PURCHASE", "42", now, Some(FAR));
+    entitlement["entitlement_ids"] = json!(["pro", "ads\u{0}free"]);
+    cases.push(body(&entitlement));
+    cases.push(
+        json!({ "api_version": "1.0\u{0}", "event": purchase("e1", "INITIAL_PURCHASE", "42", now, Some(FAR)) })
+            .to_string(),
+    );
+
+    for case in cases {
+        app.post("/api/revenuecat/webhook")
+            .header("authorization", AUTHORIZATION)
+            .header("content-type", "application/json")
+            .body(case)
+            .await
+            .assert_status(400)
+            .assert_json_path("status", "invalid");
+    }
+
+    assert_eq!(count("revenuecat_events").await, 0);
+    assert_eq!(count("revenuecat_entitlements").await, 0);
+
+    // One in a value that is kept only in the recorded body is stored with it.
+    let mut aliased = purchase("e1", "INITIAL_PURCHASE", "42", now, Some(FAR));
+    aliased["aliases"] = json!(["42", "4\u{0}2"]);
+    deliver(&app, &aliased).await.assert_json_path("status", "processed");
+    assert_eq!(stored_payload("e1").await["event"]["aliases"], json!(["42", "4\u{0}2"]));
+}
+
+#[laravel::test(app = create)]
+async fn an_event_naming_too_many_entitlements_or_previous_owners_is_refused(app: Application) {
+    let now = now_ms();
+    let ids = |count: usize| (0..count).map(|n| format!("id-{n}")).collect::<Vec<_>>();
+    let mut purchased = purchase("e1", "INITIAL_PURCHASE", "42", now, Some(FAR));
+    purchased["entitlement_ids"] = json!(ids(101));
+    let mut transfer = purchase("e2", "TRANSFER", "42", now, None);
+    transfer["transferred_from"] = json!(ids(101));
+
+    for event in [&purchased, &transfer] {
+        deliver(&app, event)
+            .await
+            .assert_status(400)
+            .assert_json_path("status", "invalid");
+    }
+    assert_eq!(count("revenuecat_events").await, 0);
+
+    purchased["entitlement_ids"] = json!(ids(100));
+    deliver(&app, &purchased).await.assert_json_path("status", "processed");
+    assert_eq!(count("revenuecat_entitlements").await, 100);
+}
+
+#[laravel::test(app = create)]
+async fn a_temporary_grant_dated_long_after_it_arrived_lasts_a_day_from_when_it_arrived(app: Application) {
+    let now = now_ms();
+    let grant = purchase("e1", "TEMPORARY_ENTITLEMENT_GRANT", "42", now + 400 * DAY, None);
+
+    deliver(&app, &grant).await.assert_json_path("status", "processed");
+
+    let stored = app
+        .resolve::<RevenueCat>()
+        .await
+        .entitlements(&user("42"))
+        .await
+        .unwrap();
+    let expires_at = stored[0].expires_at.unwrap().as_millisecond();
+    assert!(expires_at > now + DAY, "{expires_at}");
+    assert!(expires_at <= now_ms() + MAX_EARLY_MS + DAY, "{expires_at}");
+}
+
+#[laravel::test(app = create)]
+async fn a_subscriber_whose_times_cannot_be_stored_fails_and_changes_nothing(app: Application) {
+    let now = now_ms();
+    deliver(&app, &purchase("e1", "INITIAL_PURCHASE", "42", now - DAY, Some(FAR))).await;
+    let revenuecat = app.resolve::<RevenueCat>().await;
+    let before = revenuecat.entitlements(&user("42")).await.unwrap();
+
+    let listed = |change: fn(&mut SubscriberEntitlement)| {
+        let mut entitlement = SubscriberEntitlement::new("pro");
+        entitlement.product_id = Some("pro_yearly".to_owned());
+        entitlement.store = Some(Store::AppStore);
+        entitlement.environment = Some(Environment::Production);
+        change(&mut entitlement);
+        let mut subscriber = Subscriber::default();
+        subscriber.request_date_ms = Some(now);
+        subscriber.entitlements.push(entitlement);
+        subscriber
+    };
+    let mut undated = Subscriber::default();
+    undated.request_date_ms = Some(i64::MIN);
+
+    for subscriber in [
+        listed(|entitlement| entitlement.purchased_at_ms = Some(i64::MIN)),
+        listed(|entitlement| entitlement.expires_at_ms = Some(i64::MAX)),
+        listed(|entitlement| entitlement.grace_period_expires_at_ms = Some(i64::MAX)),
+        undated,
+    ] {
+        let error = revenuecat
+            .apply_subscriber(&user("42"), &AppUserId::new("42"), &subscriber)
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("is not a time that can be stored"), "{error}");
+        assert_eq!(revenuecat.entitlements(&user("42")).await.unwrap(), before);
+    }
+    assert!(has_pro(&app, "42").await);
+}
+
+#[laravel::test(app = production_only)]
+async fn forgetting_a_user_finds_events_recorded_for_them_that_were_never_applied(app: Application) {
+    let now = now_ms();
+    // From an environment that isn't accepted, under an anonymous id, with the user's id among
+    // the aliases.
+    for (id, alias) in [("e1", "app-7"), ("e2", "app-8")] {
+        let mut event = purchase(id, "INITIAL_PURCHASE", "$RCAnonymousID:abc", now, Some(FAR));
+        event["environment"] = json!("SANDBOX");
+        event["aliases"] = json!([alias]);
+        deliver(&app, &event)
+            .await
+            .assert_json_path("status", "other_environment");
+    }
+
+    let forgotten = app.resolve::<RevenueCat>().await.forget(&user("7")).await.unwrap();
+
+    assert_eq!((forgotten.entitlements, forgotten.events), (0, 1));
+    assert_eq!(stored_payload("e2").await["event"]["aliases"], json!(["app-8"]));
+    assert_eq!(count("revenuecat_events").await, 1);
+}
+
+#[laravel::test(app = production_only)]
+async fn a_refresh_leaves_alone_an_entitlement_revenuecat_lists_without_its_environment(app: Application) {
+    let now = now_ms();
+    deliver(&app, &purchase("e1", "INITIAL_PURCHASE", "app-7", now - DAY, Some(FAR))).await;
+    let mut ads_free = purchase("e2", "INITIAL_PURCHASE", "app-7", now - DAY, Some(FAR));
+    ads_free["entitlement_ids"] = json!(["ads_free"]);
+    ads_free["product_id"] = json!("ads_free_monthly");
+    deliver(&app, &ads_free).await;
+    // RevenueCat lists `pro`, with no purchase to say where it was bought, and no `ads_free`.
+    let mut response = subscriber_response(
+        now,
+        &json!({ "pro": { "product_identifier": "pro_monthly", "expires_date": "2999-01-01T00:00:00Z" } }),
+    );
+    response["subscriber"]["subscriptions"] = json!({});
+    let _http = client::fake().with("api.revenuecat.com/*", response);
+    let revenuecat = app.resolve::<RevenueCat>().await;
+
+    revenuecat.refresh(&user("7")).await.unwrap();
+
+    assert!(revenuecat.has_active(&user("7"), Access::Pro).await.unwrap());
+    assert!(!revenuecat.has_active(&user("7"), Access::AdsFree).await.unwrap());
+    assert_eq!(count("revenuecat_entitlements").await, 2);
+}
+
+#[laravel::test]
+async fn a_failed_refresh_does_not_name_the_customer() {
+    let app = configure().create();
+
+    app.scope(async || {
+        let _http = client::fake().with("*", 500);
+
+        let error = app
+            .resolve::<RevenueCat>()
+            .await
+            .refresh(&user("someone@example.com"))
+            .await
+            .unwrap_err();
+
+        let message = format!("{error} {error:?}");
+        assert!(message.contains("api.revenuecat.com"), "{message}");
+        assert!(!message.contains("someone"), "{message}");
+    })
+    .await;
 }
 
 #[laravel::test]
@@ -1647,6 +1882,15 @@ async fn a_replay_notifies_listeners_that_failed_when_the_event_was_applied(app:
         .assert_ok()
         .assert_json_path("status", "duplicate");
 
+    // Its listeners may still be running, so a replay leaves it alone for five minutes.
+    let early = revenuecat.replay().await.unwrap();
+    assert_eq!((early.notified, early.unnotified), (0, 0));
+    applied_minutes_ago(4).await;
+    let early = revenuecat.replay().await.unwrap();
+    assert_eq!((early.notified, early.unnotified), (0, 0));
+    assert_eq!(HEARD.lock().unwrap().len(), 1);
+
+    applied_minutes_ago(6).await;
     let failing = revenuecat.replay().await.unwrap();
     assert_eq!((failing.notified, failing.unnotified, failing.processed), (0, 1, 0));
     assert_eq!(HEARD.lock().unwrap().len(), 1);
@@ -1673,6 +1917,7 @@ async fn a_replay_notifies_listeners_that_failed_when_the_event_was_applied(app:
     deliver(&app, &event).await.assert_status(500);
     LISTENER_FAILS.store(false, std::sync::atomic::Ordering::SeqCst);
 
+    applied_minutes_ago(6).await;
     assert_eq!(revenuecat.replay().await.unwrap().notified, 1);
     assert_eq!(
         HEARD.lock().unwrap().last(),
@@ -1834,6 +2079,7 @@ async fn a_replay_notifies_no_one_of_an_applied_event_it_has_no_user_for(app: Ap
         .update(db::values! { notified_at: None::<i64>, user_id: None::<String> })
         .await
         .unwrap();
+    applied_minutes_ago(6).await;
     let revenuecat = app.resolve::<RevenueCat>().await;
 
     let replayed = revenuecat.replay().await.unwrap();

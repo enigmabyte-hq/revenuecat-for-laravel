@@ -350,8 +350,8 @@ pub struct Replayed {
     pub unreadable: u64,
     /// Events applied earlier whose listeners hadn't finished, and have now.
     pub notified: u64,
-    /// Events whose listeners failed during this replay. Their errors are reported, and the next
-    /// replay tries them again.
+    /// Events whose listeners failed during this replay. Their errors are reported, and a replay
+    /// five minutes or more after the event was applied tries them again.
     pub unnotified: u64,
 }
 
@@ -379,6 +379,10 @@ pub struct Forgotten {
     /// Recorded webhook events deleted.
     pub events: u64,
 }
+
+/// How long after an event was applied a replay leaves its listeners alone, so it doesn't notify
+/// them again while they are still running.
+const NOTIFY_AGAIN_AFTER_MS: i64 = 300_000;
 
 const REPLAY_BATCH: u64 = 500;
 /// How many rows one statement names when deleting by key.
@@ -663,7 +667,7 @@ impl RevenueCat {
             let at = dated(event.event_timestamp_ms, arrived);
             let access = match self.access(event, at) {
                 Ok(access) => access,
-                Err(left) => return Ok(left),
+                Err(left) => return unapplied(&row, user_id.as_ref(), left).await,
             };
 
             let Some(user_id) = user_id.clone() else {
@@ -774,12 +778,9 @@ impl RevenueCat {
     /// The user an event is about, if any, and the users a `TRANSFER` moved purchases away from.
     /// A transfer to a customer who isn't a user is still about the first of those.
     async fn users_of(&self, event: &WebhookEvent) -> laravel::Result<(Option<UserId>, Vec<UserId>)> {
-        let to = self.users.find(&event.app_user_ids()).await?;
+        let to = storable_user(self.users.find(&event.app_user_ids()).await?);
         let previous_owners = self.previous_owners(to.as_ref(), event).await?;
         let user_id = to.or_else(|| previous_owners.first().cloned());
-        if let Some(user_id) = &user_id {
-            storable([("user id", Some(user_id.as_str()), lengths::ID)])?;
-        }
 
         Ok((user_id, previous_owners))
     }
@@ -792,7 +793,7 @@ impl RevenueCat {
             return Ok(owners);
         }
         for id in &event.transferred_from {
-            if let Some(from) = self.users.find(&[AppUserId::new(id.as_str())]).await?
+            if let Some(from) = storable_user(self.users.find(&[AppUserId::new(id.as_str())]).await?)
                 && Some(&from) != to
                 && !owners.contains(&from)
             {
@@ -828,6 +829,8 @@ impl RevenueCat {
             .url_parameters([("app_user_id", app_user_id.as_str())])
             .token(secret_key)
             .header("accept", "application/json")
+            // The path names the customer, so errors and traces give the host alone.
+            .redact_url()
             .ensure_successful()
             .await?
             .json()?;
@@ -838,8 +841,14 @@ impl RevenueCat {
     /// Delete everything stored for one of your users, for when their account is deleted: their
     /// entitlements, and the recorded events that were applied for them or that name one of
     /// their app user ids (the one [`Users::app_user_id`] gives, and those their entitlements
-    /// were last heard of under). RevenueCat's own records are not touched. A later event for
-    /// the same customer is applied as usual, so stop finding the user in your [`Users`] first.
+    /// were last heard of under). RevenueCat's own records are not touched. An event applied for
+    /// another user that names this one, such as a `TRANSFER` away from them, is kept until it
+    /// is pruned.
+    ///
+    /// A later event for the same customer is applied as usual, so stop finding the user in your
+    /// [`Users`] first. [`AppUserIdIsUserId`](crate::AppUserIdIsUserId) finds every customer who
+    /// logged in: an application that deletes accounts needs [`Users`] of its own that find only
+    /// the users it still has.
     pub async fn forget(&self, user: &UserId) -> laravel::Result<Forgotten> {
         let user_id = user.as_str();
         let app_user_id = self.users.app_user_id(user).await?;
@@ -944,14 +953,16 @@ impl RevenueCat {
 
     /// Dispatch [`WebhookProcessed`] for each applied event whose listeners haven't finished: one
     /// of them failed, or the application stopped first. A listener that finished before the
-    /// failure hears the event again.
+    /// failure hears the event again. An event applied in the last five minutes is left for a
+    /// later replay, since its listeners may still be running.
     async fn notify_again(&self, replayed: &mut Replayed) -> laravel::Result<()> {
+        let settled_before = now_ms().saturating_sub(NOTIFY_AGAIN_AFTER_MS);
         let mut after = 0_i64;
 
         loop {
             let batch: Vec<Unnotified> = db::table(EVENTS)
                 .select(["id", "payload", "user_id"])
-                .filter(col("processed_at").is_not_null() & col("notified_at").is_null())
+                .filter(col("processed_at").lt(settled_before) & col("notified_at").is_null())
                 .filter(col("id").gt(after))
                 .order_by(col("id"))
                 .limit(REPLAY_BATCH)
@@ -1052,27 +1063,8 @@ impl RevenueCat {
         let canonical = subscriber.app_user_id.as_deref().unwrap_or(app_user_id.as_str());
         let mut known = subscriber.app_user_ids();
         known.push(app_user_id.clone());
-        storable([
-            ("user id", Some(user_id), lengths::ID),
-            ("app user id", Some(canonical), lengths::ID),
-        ])?;
-        for entitlement in &subscriber.entitlements {
-            storable([
-                ("entitlement", Some(entitlement.entitlement.as_str()), lengths::ID),
-                ("product", entitlement.product_id.as_deref(), lengths::ID),
-                ("store", entitlement.store.as_ref().map(Store::as_str), lengths::LABEL),
-                (
-                    "environment",
-                    entitlement.environment.as_ref().map(Environment::as_str),
-                    lengths::LABEL,
-                ),
-                (
-                    "period type",
-                    entitlement.period_type.as_ref().map(PeriodType::as_str),
-                    lengths::LABEL,
-                ),
-            ])?;
-        }
+        storable_subscriber(user_id, canonical, subscriber, at)?;
+        let unplaced = self.unplaced(subscriber);
 
         db::transaction_with_attempts(self.config.transaction_attempts, async |tx| {
             let driver = tx.driver();
@@ -1121,6 +1113,7 @@ impl RevenueCat {
                 .filter(|row| {
                     row.user_id == user_id
                         && !expected.contains(&row.entitlement_key)
+                        && !unplaced.contains(&row.entitlement.as_str())
                         && row.last_event_at <= at
                         && row.expires_at.is_none_or(|expires_at| expires_at > at)
                         && row
@@ -1148,6 +1141,17 @@ impl RevenueCat {
         .await?;
 
         self.entitlements(user).await
+    }
+
+    /// The entitlements RevenueCat lists without saying which environment they were bought in,
+    /// where such a purchase doesn't count: they are neither stored nor taken for gone.
+    fn unplaced<'a>(&self, subscriber: &'a Subscriber) -> Vec<&'a str> {
+        subscriber
+            .entitlements
+            .iter()
+            .filter(|entitlement| entitlement.environment.is_none() && !self.accepted.unnamed())
+            .map(|entitlement| entitlement.entitlement.as_str())
+            .collect()
     }
 
     /// Every entitlement stored for a user, active or not, by entitlement.
@@ -1365,15 +1369,95 @@ fn dated(carried: Option<i64>, arrived: i64) -> i64 {
     carried.unwrap_or(arrived).min(arrived.saturating_add(MAX_EARLY_MS))
 }
 
-/// Fails when one of these values has more characters than its column holds, before anything
-/// is written.
+/// Fails when one of these values holds a NUL character or has more characters than its column
+/// holds, before anything is written.
 fn storable<'a>(values: impl IntoIterator<Item = (&'static str, Option<&'a str>, usize)>) -> laravel::Result<()> {
+    let values: Vec<_> = values.into_iter().collect();
+    if let Some(name) = lengths::first_with_nul(values.iter().map(|&(name, value, _)| (name, value))) {
+        return Err(laravel::abort_with(
+            500,
+            format!("revenuecat-for-laravel: the {name} holds a NUL character."),
+        ));
+    }
+
     match lengths::first_too_long(values) {
         Some((name, most)) => Err(laravel::abort_with(
             500,
             format!("revenuecat-for-laravel: the {name} is longer than {most} characters."),
         )),
         None => Ok(()),
+    }
+}
+
+/// Fails when a subscriber dated `at` has a value or a time that can't be stored for this user,
+/// before anything is written.
+fn storable_subscriber(user_id: &str, app_user_id: &str, subscriber: &Subscriber, at: i64) -> laravel::Result<()> {
+    storable([
+        ("user id", Some(user_id), lengths::ID),
+        ("app user id", Some(app_user_id), lengths::ID),
+    ])?;
+    for entitlement in &subscriber.entitlements {
+        storable([
+            ("entitlement", Some(entitlement.entitlement.as_str()), lengths::ID),
+            ("product", entitlement.product_id.as_deref(), lengths::ID),
+            ("store", entitlement.store.as_ref().map(Store::as_str), lengths::LABEL),
+            (
+                "environment",
+                entitlement.environment.as_ref().map(Environment::as_str),
+                lengths::LABEL,
+            ),
+            (
+                "period type",
+                entitlement.period_type.as_ref().map(PeriodType::as_str),
+                lengths::LABEL,
+            ),
+        ])?;
+        storable_times([
+            ("purchase date", entitlement.purchased_at_ms),
+            ("expiry", entitlement.expires_at_ms),
+            ("grace period's end", entitlement.grace_period_expires_at_ms),
+        ])?;
+    }
+
+    storable_times([("request date", Some(at))])
+}
+
+/// Leave an event recorded but unapplied, noting the user it is for, so forgetting the user
+/// finds it.
+async fn unapplied(event: &db::Builder, user_id: Option<&UserId>, left: Handled) -> laravel::Result<Handled> {
+    if let Some(user_id) = user_id {
+        event.clone().update(values! { user_id: user_id.as_str() }).await?;
+    }
+
+    Ok(left)
+}
+
+/// Fails when one of these times is one no timestamp holds, which couldn't be read back from the
+/// database, before anything is written.
+fn storable_times(times: impl IntoIterator<Item = (&'static str, Option<i64>)>) -> laravel::Result<()> {
+    let unusable = times
+        .into_iter()
+        .find(|(_, time)| time.is_some_and(|millis| Timestamp::from_millisecond(millis).is_err()));
+
+    match unusable {
+        Some((name, _)) => Err(laravel::abort_with(
+            500,
+            format!("revenuecat-for-laravel: the {name} is not a time that can be stored."),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// The user your [`Users`] found, unless their id can't be stored. Such a customer is taken for
+/// no user of yours, so the event is recorded for a later replay, and the id is reported.
+fn storable_user(found: Option<UserId>) -> Option<UserId> {
+    let user_id = found?;
+    match storable([("user id", Some(user_id.as_str()), lengths::ID)]) {
+        Ok(()) => Some(user_id),
+        Err(error) => {
+            laravel::report(error);
+            None
+        }
     }
 }
 
