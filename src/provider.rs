@@ -11,26 +11,45 @@ use laravel::prelude::*;
 use crate::config::RevenueCatConfig;
 use crate::ids::UserId;
 use crate::revenuecat::RevenueCat;
-use crate::users::{AppUserIdIsUserId, Users};
+use crate::users::Users;
 
 laravel::db::migrations!(fn migrations = "database/migrations");
 
-/// Registers the package: its settings, the [`RevenueCat`] service, the default [`Users`]
-/// binding, the `revenuecat_events` and `revenuecat_entitlements` migrations, the webhook route,
-/// and the `revenuecat:refresh`, `revenuecat:replay` and `revenuecat:prune` commands.
+/// Registers the package: its settings, the [`RevenueCat`] service, your [`Users`], the
+/// `revenuecat_events` and `revenuecat_entitlements` migrations, the webhook route, and the
+/// `revenuecat:refresh`, `revenuecat:replay` and `revenuecat:prune` commands.
+///
+/// It is built with the [`Users`] that say which of your users a RevenueCat customer is, so
+/// every application chooses one:
+///
+/// ```
+/// use revenuecat_for_laravel::{AppUserIdIsUserId, RevenueCatServiceProvider};
+///
+/// let provider = RevenueCatServiceProvider::new(AppUserIdIsUserId);
+/// ```
+///
+/// There is no provider without them:
+///
+/// ```compile_fail
+/// let provider = revenuecat_for_laravel::RevenueCatServiceProvider;
+/// let _: &dyn std::any::Any = &provider;
+/// ```
 ///
 /// Booting fails when `REVENUECAT_WEBHOOK_AUTHORIZATION` is set but shorter than
-/// [`RevenueCatConfig::MIN_WEBHOOK_AUTHORIZATION`].
-///
-/// To map app user ids to your users your own way, bind your [`Users`] in `with_services`,
-/// which runs after the package's providers:
-///
-/// ```ignore
-/// .with_services(|app| {
-///     app.singleton_as(|_| async { Ok(Arc::new(ByPublicId) as Arc<dyn Users>) });
-/// })
-/// ```
-pub struct RevenueCatServiceProvider;
+/// [`RevenueCatConfig::MIN_WEBHOOK_AUTHORIZATION`], or when `REVENUECAT_ENVIRONMENTS` names
+/// anything but `PRODUCTION` and `SANDBOX`.
+pub struct RevenueCatServiceProvider {
+    users: Arc<dyn Users>,
+}
+
+impl RevenueCatServiceProvider {
+    /// The provider, with the [`Users`] that map RevenueCat's app user ids to your users.
+    /// [`AppUserIdIsUserId`](crate::AppUserIdIsUserId) is the one for applications whose mobile
+    /// app logs in to RevenueCat with the user's id.
+    pub fn new(users: impl Users) -> Self {
+        Self { users: Arc::new(users) }
+    }
+}
 
 impl ServiceProvider for RevenueCatServiceProvider {
     fn config(&self, config: &mut Config, env: &Env) {
@@ -47,7 +66,11 @@ impl ServiceProvider for RevenueCatServiceProvider {
         app.discover(env!("CARGO_CRATE_NAME"));
         app.migrations().add(migrations());
 
-        app.singleton_as(|_| async { Ok(Arc::new(AppUserIdIsUserId) as Arc<dyn Users>) });
+        let users = Arc::clone(&self.users);
+        app.singleton_as(move |_| {
+            let users = Arc::clone(&users);
+            async move { Ok(users) }
+        });
         app.singleton(async |app| {
             let config = app.config().section::<RevenueCatConfig>().clone();
             let users = app.resolve::<dyn Users>().await?;
@@ -64,20 +87,21 @@ impl ServiceProvider for RevenueCatServiceProvider {
     }
 
     fn boot(&self, app: &Container) -> impl Future<Output = laravel::Result<()>> + Send {
-        let weak = app.config().section::<RevenueCatConfig>().weak_webhook_authorization();
+        let config = app.config().section::<RevenueCatConfig>();
+        let problem = if config.weak_webhook_authorization() {
+            Some(format!(
+                "REVENUECAT_WEBHOOK_AUTHORIZATION must be at least {} characters. Generate one with `openssl rand -hex 32`.",
+                RevenueCatConfig::MIN_WEBHOOK_AUTHORIZATION
+            ))
+        } else {
+            config.environments().err()
+        };
 
         async move {
-            if weak {
-                return Err(laravel::abort_with(
-                    500,
-                    format!(
-                        "revenuecat-for-laravel: REVENUECAT_WEBHOOK_AUTHORIZATION must be at least {} characters. Generate one with `openssl rand -hex 32`.",
-                        RevenueCatConfig::MIN_WEBHOOK_AUTHORIZATION
-                    ),
-                ));
+            match problem {
+                Some(problem) => Err(laravel::abort_with(500, format!("revenuecat-for-laravel: {problem}"))),
+                None => Ok(()),
             }
-
-            Ok(())
         }
     }
 }
@@ -124,15 +148,20 @@ pub async fn replay(console: &mut Console, revenuecat: Inject<RevenueCat>) -> la
     let replayed = revenuecat.replay().await?;
 
     console.info(format!(
-        "Applied {} events. Still unapplied: {} for unknown customers, {} from other environments, {} in an unsupported format, {} unreadable.",
-        replayed.processed, replayed.ignored, replayed.other_environment, replayed.unsupported, replayed.unreadable
+        "Applied {} events. Still unapplied: {} for unknown customers, {} from other environments, {} in an unsupported format, {} without an expiry, {} unreadable.",
+        replayed.processed,
+        replayed.ignored,
+        replayed.other_environment,
+        replayed.unsupported,
+        replayed.incomplete,
+        replayed.unreadable
     ));
 
     Ok(())
 }
 
 /// Delete recorded webhook events applied more than `--days` days ago. Events not applied yet are
-/// kept for `revenuecat:replay`.
+/// kept for `revenuecat:replay`, unless `--unapplied-days` says how long to keep those.
 #[command("revenuecat:prune")]
 pub async fn prune(
     console: &mut Console,
@@ -140,12 +169,21 @@ pub async fn prune(
     /// Keep events applied within this many days.
     #[arg(long, default_value_t = 90)]
     days: u32,
+    /// Also delete events left unapplied for more than this many days.
+    #[arg(long)]
+    unapplied_days: Option<u32>,
 ) -> laravel::Result<()> {
     let deleted = revenuecat.prune(days).await?;
-
     console.info(format!(
         "Deleted {deleted} webhook events applied more than {days} days ago."
     ));
+
+    if let Some(days) = unapplied_days {
+        let deleted = revenuecat.prune_unapplied(days).await?;
+        console.info(format!(
+            "Deleted {deleted} webhook events left unapplied for more than {days} days."
+        ));
+    }
 
     Ok(())
 }

@@ -22,12 +22,26 @@ fn cases() -> u32 {
 /// leave the service and the reference model in agreement at every step.
 #[laravel::test]
 async fn the_service_agrees_with_the_model() {
-    let app = common::create();
+    agree_with_the_model(common::create()).await;
+}
+
+/// The same where billing grace periods don't count.
+#[laravel::test]
+async fn the_service_agrees_with_the_model_without_grace_periods() {
+    let app = common::configure()
+        .with_envs([("REVENUECAT_GRACE_PERIODS", "false")])
+        .create();
+
+    agree_with_the_model(app).await;
+}
+
+async fn agree_with_the_model(app: laravel::testing::prelude::Application) {
     let mut runner = TestRunner::new(Config::default());
     let inputs = common::steps();
 
     app.scope(async || {
         let service = app.resolve::<RevenueCat>().await;
+        let mut graced = 0;
 
         for case in 0..cases() {
             let (facts, steps) = inputs.new_tree(&mut runner).unwrap().current();
@@ -37,7 +51,11 @@ async fn the_service_agrees_with_the_model() {
             if let Err(disagreement) = common::play(&service, &facts, &steps).await {
                 panic!("case {case}: {disagreement}\nfacts: {facts:#?}\nsteps: {steps:#?}");
             }
+            graced += usize::from(common::has_a_later_grace_period(&facts));
         }
+
+        // The cases must reach the rule the setting changes.
+        assert!(graced > 0, "no case had a grace period ending after its expiry");
     })
     .await;
 }
@@ -80,6 +98,49 @@ async fn the_order_of_deliveries_does_not_matter() {
         }
 
         clear().await;
+    })
+    .await;
+}
+
+/// Where only production purchases count, no purchase from anywhere else grants access, whatever
+/// the events and their order. A temporary grant names no environment, and lasts a day at most.
+#[laravel::test]
+async fn nothing_from_another_environment_grants_access_in_production() {
+    let app = common::configure()
+        .with_envs([("REVENUECAT_ENVIRONMENTS", "PRODUCTION")])
+        .create();
+    let mut runner = TestRunner::new(Config::default());
+    let inputs = common::facts_from_other_environments();
+
+    app.scope(async || {
+        let service = app.resolve::<RevenueCat>().await;
+
+        for case in 0..cases() {
+            let facts = inputs.new_tree(&mut runner).unwrap().current();
+            db::table("revenuecat_events").delete().await.unwrap();
+            db::table("revenuecat_entitlements").delete().await.unwrap();
+            let base = common::now_ms();
+
+            for (index, (fact, environment)) in facts.iter().enumerate() {
+                common::deliver_from(&service, base, index, fact, *environment)
+                    .await
+                    .unwrap();
+            }
+
+            for row in common::granting(&service).await {
+                assert!(
+                    row.last_event_type() == "TEMPORARY_ENTITLEMENT_GRANT"
+                        && row.environment().is_none()
+                        && row
+                            .expires_at()
+                            .is_some_and(|expires_at| expires_at <= base + 86_400_000),
+                    "case {case}: {row:?}\nfacts: {facts:#?}"
+                );
+            }
+        }
+
+        db::table("revenuecat_events").delete().await.unwrap();
+        db::table("revenuecat_entitlements").delete().await.unwrap();
     })
     .await;
 }

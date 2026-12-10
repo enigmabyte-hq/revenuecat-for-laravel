@@ -7,37 +7,195 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::ids::AppUserId;
+use laravel::time::Timestamp;
 
-/// Event types that grant, extend or end an entitlement. Any other type (`TEST`, `TRANSFER`,
-/// `SUBSCRIBER_ALIAS`, `EXPERIMENT_ENROLLMENT`, `INVOICE_ISSUANCE`, ...) is recorded and passed to
-/// your listeners, but changes no entitlement.
-pub const ENTITLEMENT_EVENTS: [&str; 12] = [
-    "INITIAL_PURCHASE",
-    "RENEWAL",
-    "PRODUCT_CHANGE",
-    "CANCELLATION",
-    "UNCANCELLATION",
-    "NON_RENEWING_PURCHASE",
-    "SUBSCRIPTION_PAUSED",
-    "EXPIRATION",
-    "BILLING_ISSUE",
-    "SUBSCRIPTION_EXTENDED",
-    "TEMPORARY_ENTITLEMENT_GRANT",
-    "REFUND_REVERSED",
-];
+/// The type of a webhook event. The types this package acts on each have a variant; every other
+/// one (`SUBSCRIBER_ALIAS`, `EXPERIMENT_ENROLLMENT`, `INVOICE_ISSUANCE`, ...) is an
+/// [`Other`](Self::Other) holding its name, and is recorded and passed to your listeners but
+/// changes no entitlement.
+///
+/// It compares with its name, so `event.event_type == "RENEWAL"` works.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum EventType {
+    /// `INITIAL_PURCHASE`
+    InitialPurchase,
+    /// `RENEWAL`
+    Renewal,
+    /// `PRODUCT_CHANGE`
+    ProductChange,
+    /// `CANCELLATION`
+    Cancellation,
+    /// `UNCANCELLATION`
+    Uncancellation,
+    /// `NON_RENEWING_PURCHASE`
+    NonRenewingPurchase,
+    /// `SUBSCRIPTION_PAUSED`
+    SubscriptionPaused,
+    /// `EXPIRATION`
+    Expiration,
+    /// `BILLING_ISSUE`
+    BillingIssue,
+    /// `SUBSCRIPTION_EXTENDED`
+    SubscriptionExtended,
+    /// `TEMPORARY_ENTITLEMENT_GRANT`
+    TemporaryEntitlementGrant,
+    /// `REFUND_REVERSED`
+    RefundReversed,
+    /// `TRANSFER`
+    Transfer,
+    /// `TEST`
+    Test,
+    /// Any other type, by its name in upper case.
+    Other(String),
+}
 
-/// Event types that end access at once, whatever the expiry date says. Every other entitlement
-/// event leaves access on until the expiry date: a cancelled subscription runs to the end of the
-/// period it was paid for, and a `SUBSCRIPTION_PAUSED` subscription pauses at the end of its
-/// period, when RevenueCat sends an `EXPIRATION`. A `CANCELLATION` without an expiry also ends
-/// access at once: it is the refund of a purchase that never expires.
-pub const ENDING_EVENTS: [&str; 1] = ["EXPIRATION"];
+/// What a type of event says about access.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Rule {
+    /// Access until the expiry the event gives. One without an expiry is incomplete.
+    Subscription,
+    /// Access until the expiry, or for good when there is none.
+    OneTime,
+    /// As a subscription, unless it is a refund or has no expiry, which end access at once.
+    Cancellation,
+    /// Access for a day at most.
+    Temporary,
+    /// Access ends at once.
+    Ends,
+    /// Not about entitlements.
+    Nothing,
+}
+
+impl EventType {
+    /// The type with this name, in upper case.
+    #[must_use]
+    pub fn from_name(name: &str) -> Self {
+        match name {
+            "INITIAL_PURCHASE" => Self::InitialPurchase,
+            "RENEWAL" => Self::Renewal,
+            "PRODUCT_CHANGE" => Self::ProductChange,
+            "CANCELLATION" => Self::Cancellation,
+            "UNCANCELLATION" => Self::Uncancellation,
+            "NON_RENEWING_PURCHASE" => Self::NonRenewingPurchase,
+            "SUBSCRIPTION_PAUSED" => Self::SubscriptionPaused,
+            "EXPIRATION" => Self::Expiration,
+            "BILLING_ISSUE" => Self::BillingIssue,
+            "SUBSCRIPTION_EXTENDED" => Self::SubscriptionExtended,
+            "TEMPORARY_ENTITLEMENT_GRANT" => Self::TemporaryEntitlementGrant,
+            "REFUND_REVERSED" => Self::RefundReversed,
+            "TRANSFER" => Self::Transfer,
+            "TEST" => Self::Test,
+            other => Self::Other(other.to_owned()),
+        }
+    }
+
+    /// The type's name, as RevenueCat writes it.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::InitialPurchase => "INITIAL_PURCHASE",
+            Self::Renewal => "RENEWAL",
+            Self::ProductChange => "PRODUCT_CHANGE",
+            Self::Cancellation => "CANCELLATION",
+            Self::Uncancellation => "UNCANCELLATION",
+            Self::NonRenewingPurchase => "NON_RENEWING_PURCHASE",
+            Self::SubscriptionPaused => "SUBSCRIPTION_PAUSED",
+            Self::Expiration => "EXPIRATION",
+            Self::BillingIssue => "BILLING_ISSUE",
+            Self::SubscriptionExtended => "SUBSCRIPTION_EXTENDED",
+            Self::TemporaryEntitlementGrant => "TEMPORARY_ENTITLEMENT_GRANT",
+            Self::RefundReversed => "REFUND_REVERSED",
+            Self::Transfer => "TRANSFER",
+            Self::Test => "TEST",
+            Self::Other(name) => name,
+        }
+    }
+
+    /// Whether this type of event grants, extends or ends an entitlement.
+    #[must_use]
+    pub fn changes_entitlements(&self) -> bool {
+        self.rule() != Rule::Nothing
+    }
+
+    // Every type is listed, so a new variant doesn't compile until it has a rule.
+    fn rule(&self) -> Rule {
+        match self {
+            Self::InitialPurchase
+            | Self::Renewal
+            | Self::ProductChange
+            | Self::Uncancellation
+            | Self::SubscriptionPaused
+            | Self::BillingIssue
+            | Self::SubscriptionExtended => Rule::Subscription,
+            Self::NonRenewingPurchase | Self::RefundReversed => Rule::OneTime,
+            Self::Cancellation => Rule::Cancellation,
+            Self::TemporaryEntitlementGrant => Rule::Temporary,
+            Self::Expiration => Rule::Ends,
+            Self::Transfer | Self::Test | Self::Other(_) => Rule::Nothing,
+        }
+    }
+}
+
+impl fmt::Display for EventType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Serialize for EventType {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl PartialEq<str> for EventType {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<&str> for EventType {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+/// The access one event gives one purchase. Times are milliseconds since the Unix epoch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Access {
+    /// Until this moment.
+    Until(i64),
+    /// With no end.
+    Forever,
+    /// None from now on. `expired_at` is the expiry the event gave, kept on the row.
+    Ended { expired_at: Option<i64> },
+}
+
+impl Access {
+    pub(crate) fn is_active(self) -> bool {
+        !matches!(self, Self::Ended { .. })
+    }
+
+    pub(crate) fn expires_at(self) -> Option<i64> {
+        match self {
+            Self::Until(expires_at) => Some(expires_at),
+            Self::Forever => None,
+            Self::Ended { expired_at } => expired_at,
+        }
+    }
+}
+
+/// A subscription event that doesn't say when its access ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Incomplete;
 
 /// How long a `TEMPORARY_ENTITLEMENT_GRANT` lasts at most. RevenueCat sends it with no expiry
 /// while a store can't confirm a purchase, and the grant lasts at most 24 hours.
 pub const TEMPORARY_GRANT_MS: i64 = 86_400_000;
 
 /// Why a webhook body was refused.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum InvalidPayload {
     /// The body isn't JSON.
@@ -56,13 +214,14 @@ pub enum InvalidPayload {
 ///
 /// Its `Debug` output leaves out [`raw`](Self::raw), whose subscriber attributes can hold email
 /// addresses, phone numbers and device ids.
+#[non_exhaustive]
 #[derive(Clone, PartialEq, Eq, Serialize)]
 pub struct WebhookEvent {
     /// RevenueCat's event id. An event without one gets a SHA-256 of its JSON instead, so a
     /// repeated delivery still has the same id.
     pub id: String,
-    /// The event type, upper case.
-    pub event_type: String,
+    /// The event type.
+    pub event_type: EventType,
     /// The app user id the event is about.
     pub app_user_id: Option<String>,
     /// The first app user id this customer had.
@@ -87,8 +246,11 @@ pub struct WebhookEvent {
     pub purchased_at_ms: Option<i64>,
     /// When the purchase stops granting access, if it ever does.
     pub expiration_at_ms: Option<i64>,
-    /// When a billing grace period ends, for a `BILLING_ISSUE` during one.
+    /// When a billing grace period ends, for an event during one.
     pub grace_period_expiration_at_ms: Option<i64>,
+    /// Why a `CANCELLATION` happened, upper case: `UNSUBSCRIBE`, `BILLING_ERROR`,
+    /// `CUSTOMER_SUPPORT`, ...
+    pub cancel_reason: Option<String>,
     /// When RevenueCat produced the event.
     pub event_timestamp_ms: Option<i64>,
     /// The body's `api_version`, if it had one.
@@ -119,7 +281,9 @@ impl WebhookEvent {
         let upper = |key: &str| text(event.get(key)).map(|value| value.to_uppercase());
         let time = |key: &str| millis(event.get(key));
 
-        let event_type = upper("type").ok_or(InvalidPayload::NoType)?;
+        let event_type = upper("type")
+            .map(|name| EventType::from_name(&name))
+            .ok_or(InvalidPayload::NoType)?;
         let id = get("id").unwrap_or_else(|| {
             let mut hasher = Sha256::new();
             canonical(&Value::Object(event.clone()), &mut hasher);
@@ -146,6 +310,7 @@ impl WebhookEvent {
             purchased_at_ms: time("purchased_at_ms"),
             expiration_at_ms: time("expiration_at_ms"),
             grace_period_expiration_at_ms: time("grace_period_expiration_at_ms"),
+            cancel_reason: upper("cancel_reason"),
             event_timestamp_ms: time("event_timestamp_ms"),
             api_version: None,
             raw: Value::Object(event.clone()),
@@ -173,7 +338,7 @@ impl WebhookEvent {
     #[must_use]
     pub fn app_user_ids(&self) -> Vec<AppUserId> {
         let mut ids: Vec<AppUserId> = Vec::new();
-        let transfer = if self.event_type == "TRANSFER" {
+        let transfer = if self.event_type == EventType::Transfer {
             self.transferred_to.as_slice()
         } else {
             &[]
@@ -197,40 +362,64 @@ impl WebhookEvent {
     /// Whether this type of event grants, extends or ends an entitlement.
     #[must_use]
     pub fn changes_entitlements(&self) -> bool {
-        ENTITLEMENT_EVENTS.contains(&self.event_type.as_str())
+        self.event_type.changes_entitlements()
     }
 
-    /// Whether this event ends access at once: an `EXPIRATION`, or a `CANCELLATION` of a purchase
-    /// that never expires, which RevenueCat sends when such a purchase is refunded.
+    /// Whether this event ends access at once: an `EXPIRATION`, a `CANCELLATION` of a purchase
+    /// that never expires, or a `CANCELLATION` whose `cancel_reason` is `CUSTOMER_SUPPORT`.
+    /// RevenueCat sends the last two when a purchase is refunded.
     #[must_use]
     pub fn ends_access(&self) -> bool {
-        ENDING_EVENTS.contains(&self.event_type.as_str())
-            || (self.event_type == "CANCELLATION" && self.expiration_at_ms.is_none())
+        matches!(self.access(0, true), Ok(Some(Access::Ended { .. })))
     }
 
     /// When the access this event grants ends, if it ever does: the expiry, or the end of a later
-    /// billing grace period, and no later than a day after a `TEMPORARY_ENTITLEMENT_GRANT`.
+    /// billing grace period, and no later than a day after a `TEMPORARY_ENTITLEMENT_GRANT`. With
+    /// `REVENUECAT_GRACE_PERIODS` off, the service stores the expiry alone.
     #[must_use]
     pub fn expires_at_ms(&self) -> Option<i64> {
-        self.expires_at_ms_given(self.event_timestamp_ms)
-    }
-
-    /// [`expires_at_ms`](Self::expires_at_ms), counting a temporary grant from `at` when the event
-    /// has no time of its own.
-    pub(crate) fn expires_at_ms_given(&self, at: Option<i64>) -> Option<i64> {
-        let expires = self
-            .expiration_at_ms
-            .map(|expires| expires.max(self.grace_period_expiration_at_ms.unwrap_or(expires)));
-        if self.event_type != "TEMPORARY_ENTITLEMENT_GRANT" {
+        let expires = self.expiry(true);
+        if self.event_type != EventType::TemporaryEntitlementGrant {
             return expires;
         }
         match (
             expires,
-            self.event_timestamp_ms.or(at).map(|at| at + TEMPORARY_GRANT_MS),
+            self.event_timestamp_ms.map(|at| at.saturating_add(TEMPORARY_GRANT_MS)),
         ) {
             (Some(expires), Some(limit)) => Some(expires.min(limit)),
             (expires, limit) => expires.or(limit),
         }
+    }
+
+    /// The expiry, or the end of a later billing grace period where those count.
+    fn expiry(&self, grace_periods: bool) -> Option<i64> {
+        let grace = self.grace_period_expiration_at_ms.filter(|_| grace_periods);
+
+        self.expiration_at_ms
+            .map(|expires| expires.max(grace.unwrap_or(expires)))
+    }
+
+    /// The access this event gives its purchase, `None` for an event that isn't about
+    /// entitlements. `at` is when the event happened, for one that carries no time of its own.
+    /// `grace_periods` is whether a billing grace period extends the expiry.
+    pub(crate) fn access(&self, at: i64, grace_periods: bool) -> Result<Option<Access>, Incomplete> {
+        let expiry = self.expiry(grace_periods);
+        let access = match self.event_type.rule() {
+            Rule::Nothing => return Ok(None),
+            Rule::Ends => Access::Ended { expired_at: expiry },
+            Rule::Subscription => Access::Until(expiry.ok_or(Incomplete)?),
+            Rule::OneTime => expiry.map_or(Access::Forever, Access::Until),
+            Rule::Cancellation => match expiry {
+                Some(expiry) if self.cancel_reason.as_deref() != Some("CUSTOMER_SUPPORT") => Access::Until(expiry),
+                expired_at => Access::Ended { expired_at },
+            },
+            Rule::Temporary => {
+                let limit = self.event_timestamp_ms.unwrap_or(at).saturating_add(TEMPORARY_GRANT_MS);
+                Access::Until(expiry.map_or(limit, |expiry| expiry.min(limit)))
+            }
+        };
+
+        Ok(Some(access))
     }
 
     /// The entitlements this event changes: the ones it names, or none for an event type that
@@ -278,6 +467,7 @@ impl fmt::Debug for WebhookEvent {
             .field("purchased_at_ms", &self.purchased_at_ms)
             .field("expiration_at_ms", &self.expiration_at_ms)
             .field("grace_period_expiration_at_ms", &self.grace_period_expiration_at_ms)
+            .field("cancel_reason", &self.cancel_reason)
             .field("event_timestamp_ms", &self.event_timestamp_ms)
             .field("api_version", &self.api_version)
             .finish_non_exhaustive()
@@ -337,12 +527,11 @@ pub(crate) fn list(value: Option<&Value>) -> Vec<String> {
 pub(crate) fn millis(value: Option<&Value>) -> Option<i64> {
     let number = value?.as_number()?;
 
-    number.as_i64().or_else(|| {
-        number
-            .as_f64()
-            .filter(|value| value.is_finite() && value.abs() < 9.0e15)
-            .map(|value| value.round() as i64)
-    })
+    number
+        .as_i64()
+        .or_else(|| number.as_f64().map(|value| value.round() as i64))
+        // A time no timestamp can hold couldn't be read back from the database.
+        .filter(|&millis| Timestamp::from_millisecond(millis).is_ok())
 }
 
 #[cfg(test)]
@@ -357,6 +546,125 @@ mod tests {
             panic!("not an object")
         };
         WebhookEvent::from_event(&event).unwrap()
+    }
+
+    #[test]
+    fn every_documented_type_is_read_and_written_back_by_name() {
+        for name in [
+            "INITIAL_PURCHASE",
+            "RENEWAL",
+            "PRODUCT_CHANGE",
+            "CANCELLATION",
+            "UNCANCELLATION",
+            "NON_RENEWING_PURCHASE",
+            "SUBSCRIPTION_PAUSED",
+            "EXPIRATION",
+            "BILLING_ISSUE",
+            "SUBSCRIPTION_EXTENDED",
+            "TEMPORARY_ENTITLEMENT_GRANT",
+            "REFUND_REVERSED",
+            "TRANSFER",
+            "TEST",
+        ] {
+            let event_type = EventType::from_name(name);
+
+            assert!(!matches!(event_type, EventType::Other(_)), "{name}");
+            assert_eq!(event_type.as_str(), name);
+            assert_eq!(event_type, *name);
+            assert_eq!(event_type.to_string(), name);
+            assert_eq!(serde_json::to_value(&event_type).unwrap(), json!(name));
+        }
+
+        assert_ne!(EventType::Renewal, "EXPIRATION");
+        assert_ne!(EventType::Renewal, *"EXPIRATION");
+        assert_eq!(EventType::Renewal, *"RENEWAL");
+
+        let other = EventType::from_name("SOMETHING_NEW");
+        assert_eq!(other, EventType::Other("SOMETHING_NEW".to_owned()));
+        assert_eq!(other.as_str(), "SOMETHING_NEW");
+        assert!(!other.changes_entitlements());
+        assert!(!EventType::Transfer.changes_entitlements());
+        assert!(!EventType::Test.changes_entitlements());
+        assert!(EventType::Expiration.changes_entitlements());
+        assert_eq!(event(json!({ "type": " renewal " })).event_type, EventType::Renewal);
+    }
+
+    #[test]
+    fn only_a_one_time_purchase_lasts_forever() {
+        let at = 1_700_000_000_000_i64;
+        let access = |event_type: &str, expires: Option<i64>| {
+            event(json!({ "type": event_type, "expiration_at_ms": expires })).access(at, true)
+        };
+
+        assert_eq!(access("NON_RENEWING_PURCHASE", None), Ok(Some(Access::Forever)));
+        assert_eq!(access("REFUND_REVERSED", None), Ok(Some(Access::Forever)));
+        assert_eq!(access("NON_RENEWING_PURCHASE", Some(at)), Ok(Some(Access::Until(at))));
+        for subscription in [
+            "INITIAL_PURCHASE",
+            "RENEWAL",
+            "PRODUCT_CHANGE",
+            "UNCANCELLATION",
+            "SUBSCRIPTION_PAUSED",
+            "BILLING_ISSUE",
+            "SUBSCRIPTION_EXTENDED",
+        ] {
+            assert_eq!(access(subscription, None), Err(Incomplete), "{subscription}");
+            assert_eq!(
+                access(subscription, Some(at)),
+                Ok(Some(Access::Until(at))),
+                "{subscription}"
+            );
+        }
+        assert_eq!(access("EXPIRATION", None), Ok(Some(Access::Ended { expired_at: None })));
+        assert_eq!(
+            access("EXPIRATION", Some(at)),
+            Ok(Some(Access::Ended { expired_at: Some(at) }))
+        );
+        assert_eq!(
+            access("CANCELLATION", None),
+            Ok(Some(Access::Ended { expired_at: None }))
+        );
+        assert_eq!(access("CANCELLATION", Some(at)), Ok(Some(Access::Until(at))));
+        assert_eq!(access("TEST", None), Ok(None));
+        assert_eq!(access("TRANSFER", Some(at)), Ok(None));
+        assert_eq!(access("SOMETHING_NEW", Some(at)), Ok(None));
+    }
+
+    #[test]
+    fn a_cancellation_by_customer_support_ends_access() {
+        let refund = event(json!({
+            "type": "CANCELLATION",
+            "cancel_reason": "customer_support",
+            "expiration_at_ms": 1_800_000_000_000_i64,
+            "grace_period_expiration_at_ms": 1_900_000_000_000_i64,
+        }));
+        let unsubscribe = event(json!({
+            "type": "CANCELLATION",
+            "cancel_reason": "UNSUBSCRIBE",
+            "expiration_at_ms": 1_800_000_000_000_i64,
+        }));
+
+        assert_eq!(refund.cancel_reason.as_deref(), Some("CUSTOMER_SUPPORT"));
+        assert!(refund.ends_access());
+        assert_eq!(
+            refund.access(0, true),
+            Ok(Some(Access::Ended {
+                expired_at: Some(1_900_000_000_000)
+            }))
+        );
+        assert!(!unsubscribe.ends_access());
+        assert_eq!(unsubscribe.access(0, true), Ok(Some(Access::Until(1_800_000_000_000))));
+    }
+
+    #[test]
+    fn times_a_timestamp_cannot_hold_are_refused() {
+        assert_eq!(millis(Some(&json!(i64::MAX))), None);
+        assert_eq!(millis(Some(&json!(i64::MIN))), None);
+        assert_eq!(millis(Some(&json!(8.0e15_f64))), None);
+        assert_eq!(millis(Some(&json!(253_402_207_200_000_i64))), Some(253_402_207_200_000));
+
+        let far = event(json!({ "type": "TEMPORARY_ENTITLEMENT_GRANT" }));
+        assert_eq!(far.access(i64::MAX, true), Ok(Some(Access::Until(i64::MAX))));
     }
 
     #[test]
@@ -392,7 +700,10 @@ mod tests {
     fn a_temporary_grant_without_a_time_counts_from_when_it_arrived() {
         let grant = event(json!({ "type": "TEMPORARY_ENTITLEMENT_GRANT" }));
         assert_eq!(grant.expires_at_ms(), None);
-        assert_eq!(grant.expires_at_ms_given(Some(1_000)), Some(1_000 + TEMPORARY_GRANT_MS));
+        assert_eq!(
+            grant.access(1_000, true),
+            Ok(Some(Access::Until(1_000 + TEMPORARY_GRANT_MS)))
+        );
     }
 
     #[test]
@@ -404,7 +715,7 @@ mod tests {
         let output = format!("{event:?}");
 
         assert!(output.starts_with("WebhookEvent { id: "));
-        assert!(output.contains(r#"event_type: "RENEWAL""#));
+        assert!(output.contains("event_type: Renewal"));
         assert!(!output.contains("someone@example.com"));
     }
 
@@ -424,6 +735,35 @@ mod tests {
         }));
         assert_eq!(past.expires_at_ms(), Some(1_601_319_047_000));
         assert_eq!(event(json!({ "type": "RENEWAL" })).expires_at_ms(), None);
+    }
+
+    #[test]
+    fn a_billing_grace_period_counts_only_when_grace_periods_do() {
+        let issue = event(json!({
+            "type": "BILLING_ISSUE",
+            "expiration_at_ms": 1_601_319_047_000_i64,
+            "grace_period_expiration_at_ms": 1_601_933_447_000_i64,
+        }));
+        let expiration = event(json!({
+            "type": "EXPIRATION",
+            "expiration_at_ms": 1_601_319_047_000_i64,
+            "grace_period_expiration_at_ms": 1_601_933_447_000_i64,
+        }));
+
+        assert_eq!(issue.access(0, true), Ok(Some(Access::Until(1_601_933_447_000))));
+        assert_eq!(issue.access(0, false), Ok(Some(Access::Until(1_601_319_047_000))));
+        assert_eq!(
+            expiration.access(0, true),
+            Ok(Some(Access::Ended {
+                expired_at: Some(1_601_933_447_000)
+            }))
+        );
+        assert_eq!(
+            expiration.access(0, false),
+            Ok(Some(Access::Ended {
+                expired_at: Some(1_601_319_047_000)
+            }))
+        );
     }
 
     #[test]
@@ -577,6 +917,113 @@ mod tests {
         }
     }
 
+    fn type_name() -> impl Strategy<Value = String> {
+        prop_oneof![
+            4 => prop::sample::select(vec![
+                "INITIAL_PURCHASE",
+                "RENEWAL",
+                "PRODUCT_CHANGE",
+                "CANCELLATION",
+                "UNCANCELLATION",
+                "NON_RENEWING_PURCHASE",
+                "SUBSCRIPTION_PAUSED",
+                "EXPIRATION",
+                "BILLING_ISSUE",
+                "SUBSCRIPTION_EXTENDED",
+                "TEMPORARY_ENTITLEMENT_GRANT",
+                "REFUND_REVERSED",
+                "TRANSFER",
+                "TEST",
+            ])
+            .prop_map(str::to_owned),
+            1 => "[A-Z_]{1,12}",
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn a_type_keeps_its_name(name in type_name()) {
+            let event_type = EventType::from_name(&name);
+
+            prop_assert_eq!(event_type.as_str(), name.as_str());
+            prop_assert_eq!(EventType::from_name(event_type.as_str()), event_type);
+        }
+
+        #[test]
+        fn access_follows_the_type_the_expiry_and_the_reason(
+            name in type_name(),
+            expires in proptest::option::of(0_i64..4_000_000_000_000),
+            grace in proptest::option::of(0_i64..4_000_000_000_000),
+            reason in proptest::option::of(prop::sample::select(vec!["UNSUBSCRIBE", "BILLING_ERROR", "CUSTOMER_SUPPORT"])),
+            stamped in proptest::option::of(0_i64..4_000_000_000_000),
+            at in 0_i64..4_000_000_000_000,
+            grace_periods: bool,
+        ) {
+            let event = event(json!({
+                "type": name,
+                "expiration_at_ms": expires,
+                "grace_period_expiration_at_ms": grace,
+                "cancel_reason": reason,
+                "event_timestamp_ms": stamped,
+            }));
+            let access = event.access(at, grace_periods);
+            let one_time = matches!(name.as_str(), "NON_RENEWING_PURCHASE" | "REFUND_REVERSED");
+
+            // Access never ends only for a one-time purchase without an expiry.
+            prop_assert_eq!(access == Ok(Some(Access::Forever)), one_time && expires.is_none());
+            // Only an event about entitlements gives any access, or is missing something.
+            prop_assert_eq!(access == Ok(None), !event.changes_entitlements());
+            if access == Err(Incomplete) {
+                prop_assert!(expires.is_none() && event.changes_entitlements());
+            }
+            prop_assert_eq!(event.ends_access(), matches!(access, Ok(Some(Access::Ended { .. }))));
+            // Whether grace periods count changes when access ends, never whether it does.
+            let other = event.access(at, !grace_periods);
+            prop_assert_eq!(access.is_err(), other.is_err());
+            prop_assert_eq!(
+                access.ok().flatten().map(Access::is_active),
+                other.ok().flatten().map(Access::is_active)
+            );
+            if name == "EXPIRATION" || (name == "CANCELLATION" && (reason == Some("CUSTOMER_SUPPORT") || expires.is_none())) {
+                prop_assert!(event.ends_access());
+            }
+            match access {
+                Ok(Some(Access::Until(until))) => {
+                    // Never past the later of the expiry and the grace period, and a temporary
+                    // grant never past a day.
+                    let grace = grace.filter(|_| grace_periods);
+                    let latest = expires.map(|expires| expires.max(grace.unwrap_or(expires)));
+                    if name == "TEMPORARY_ENTITLEMENT_GRANT" {
+                        let limit = stamped.unwrap_or(at) + TEMPORARY_GRANT_MS;
+                        prop_assert_eq!(until, latest.map_or(limit, |latest| latest.min(limit)));
+                    } else {
+                        prop_assert_eq!(Some(until), latest);
+                    }
+                    prop_assert!(Access::Until(until).is_active());
+                    prop_assert_eq!(Access::Until(until).expires_at(), Some(until));
+                }
+                Ok(Some(ended @ Access::Ended { expired_at })) => {
+                    prop_assert!(!ended.is_active());
+                    prop_assert_eq!(ended.expires_at(), expired_at);
+                }
+                Ok(Some(Access::Forever)) => {
+                    prop_assert!(Access::Forever.is_active());
+                    prop_assert_eq!(Access::Forever.expires_at(), None);
+                }
+                Ok(None) | Err(Incomplete) => {}
+            }
+        }
+
+        #[test]
+        fn every_time_read_is_one_a_timestamp_can_hold(whole: i64, fraction: f64, as_fraction: bool) {
+            let value = if as_fraction { json!(fraction) } else { json!(whole) };
+
+            if let Some(read) = millis(Some(&value)) {
+                prop_assert!(Timestamp::from_millisecond(read).is_ok());
+            }
+        }
+    }
+
     fn arbitrary_json(depth: u32) -> impl Strategy<Value = Value> {
         let leaf = prop_oneof![
             Just(Value::Null),
@@ -623,14 +1070,14 @@ mod tests {
 
     proptest! {
         #[test]
-        fn fractional_times_round_to_the_nearest_millisecond(value in -8.9e15_f64..8.9e15) {
+        fn fractional_times_round_to_the_nearest_millisecond(value in -2.0e14_f64..2.0e14) {
             #[allow(clippy::cast_possible_truncation)]
             let expected = value.round() as i64;
             prop_assert_eq!(millis(Some(&json!(value))), Some(expected));
         }
 
         #[test]
-        fn times_too_large_to_be_exact_are_refused(value in 9.0e15_f64..1.0e300, negative: bool) {
+        fn times_no_timestamp_can_hold_are_refused(value in 4.0e14_f64..1.0e300, negative: bool) {
             let value = if negative { -value } else { value };
             prop_assert_eq!(millis(Some(&json!(value))), None);
         }

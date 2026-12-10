@@ -10,7 +10,8 @@
 use laravel::db;
 use laravel::testing::prelude::*;
 use revenuecat_for_laravel::{
-    AppUserId, Handled, RevenueCat, RevenueCatServiceProvider, Subscriber, SubscriberEntitlement, UserId, WebhookEvent,
+    AppUserId, AppUserIdIsUserId, Handled, RevenueCat, RevenueCatServiceProvider, Subscriber, SubscriberEntitlement,
+    UserId, Verified, WebhookEvent,
 };
 use serde_json::{Value, json};
 
@@ -37,7 +38,7 @@ fn create() -> Application {
             ("REVENUECAT_TRANSACTION_ATTEMPTS", ATTEMPTS),
         ])
         .with_providers(|providers| {
-            providers.add(RevenueCatServiceProvider);
+            providers.add(RevenueCatServiceProvider::new(AppUserIdIsUserId));
         })
         .create()
 }
@@ -67,7 +68,7 @@ async fn all<T>(racers: impl IntoIterator<Item = impl Future<Output = T>>) -> Ve
     outcomes.into_iter().map(Option::unwrap).collect()
 }
 
-fn event(id: &str, event_type: &str, user: &str, at: i64, expires: i64) -> WebhookEvent {
+fn event(id: &str, event_type: &str, user: &str, at: i64, expires: i64) -> Verified {
     let Value::Object(event) = json!({
         "id": id,
         "type": event_type,
@@ -81,7 +82,7 @@ fn event(id: &str, event_type: &str, user: &str, at: i64, expires: i64) -> Webho
         unreachable!()
     };
 
-    WebhookEvent::from_event(&event).unwrap()
+    Verified::trusted(WebhookEvent::from_event(&event).unwrap())
 }
 
 async fn rows(table: &str) -> u64 {
@@ -118,7 +119,7 @@ async fn racing_deliveries_apply_each_event_once_and_the_newest_wins() {
             // Different events for the same purchase, delivered at once in no particular order,
             // leave it as the newest one says.
             let user = format!("many-events-{round}");
-            let events: Vec<WebhookEvent> = (0..RACERS)
+            let events: Vec<Verified> = (0..RACERS)
                 .map(|racer| {
                     let racer = i64::try_from(racer).unwrap();
                     // Spread the times so the newest is not always the last one started.
@@ -164,6 +165,7 @@ async fn racing_deliveries_apply_each_event_once_and_the_newest_wins() {
                         period_type: None,
                         purchased_at_ms: None,
                         expires_at_ms: Some(base + DAY),
+                        grace_period_expires_at_ms: None,
                     }],
                     request_date_ms: Some(base + i64::try_from(racer).unwrap()),
                 })
