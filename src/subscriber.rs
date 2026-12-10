@@ -5,9 +5,14 @@ use serde_json::{Map, Value};
 
 use crate::event::{list, millis, text};
 use crate::ids::AppUserId;
+use crate::names::{Environment, PeriodType, Store};
 
 /// A subscriber's entitlements, as RevenueCat reports them right now.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// [`from_response`](Self::from_response) reads one from RevenueCat's answer. To build one by
+/// hand, start from `Subscriber::default()` and set its fields.
+#[non_exhaustive]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Subscriber {
     /// The app user id RevenueCat answered for.
     pub app_user_id: Option<String>,
@@ -23,18 +28,19 @@ pub struct Subscriber {
 
 /// One entitlement in a [`Subscriber`]. Store, environment and period come from the purchase of
 /// the entitlement's product.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SubscriberEntitlement {
     /// The entitlement's identifier.
     pub entitlement: String,
     /// The product that grants it.
     pub product_id: Option<String>,
-    /// `APP_STORE`, `PLAY_STORE`, `STRIPE`, ..., upper case.
-    pub store: Option<String>,
-    /// `PRODUCTION` or `SANDBOX`.
-    pub environment: Option<String>,
-    /// `NORMAL`, `TRIAL`, `INTRO`, ..., upper case.
-    pub period_type: Option<String>,
+    /// The store it was purchased in.
+    pub store: Option<Store>,
+    /// The store environment it was purchased in.
+    pub environment: Option<Environment>,
+    /// The kind of billing period it is in.
+    pub period_type: Option<PeriodType>,
     /// When it was purchased, in milliseconds since the Unix epoch.
     pub purchased_at_ms: Option<i64>,
     /// When it expires, if it ever does.
@@ -44,6 +50,34 @@ pub struct SubscriberEntitlement {
 }
 
 impl SubscriberEntitlement {
+    /// An entitlement with this identifier that never expires, with nothing else known about
+    /// it. Set the public fields you need.
+    ///
+    /// ```
+    /// use revenuecat_for_laravel::{Store, Subscriber, SubscriberEntitlement};
+    ///
+    /// let mut pro = SubscriberEntitlement::new("pro");
+    /// pro.store = Some(Store::AppStore);
+    /// pro.expires_at_ms = Some(1_800_000_000_000);
+    ///
+    /// let mut subscriber = Subscriber::default();
+    /// subscriber.entitlements.push(pro);
+    ///
+    /// assert_eq!(subscriber.entitlements[0].entitlement, "pro");
+    /// ```
+    pub fn new(entitlement: impl Into<String>) -> Self {
+        Self {
+            entitlement: entitlement.into(),
+            product_id: None,
+            store: None,
+            environment: None,
+            period_type: None,
+            purchased_at_ms: None,
+            expires_at_ms: None,
+            grace_period_expires_at_ms: None,
+        }
+    }
+
     /// When it stops granting access, if it ever does: the expiry, or the end of a later billing
     /// grace period where those count.
     #[must_use]
@@ -76,16 +110,14 @@ impl Subscriber {
                     .as_deref()
                     .and_then(|product| purchase(subscriptions, non_subscriptions, product));
                 let field = |key: &str| purchase.and_then(|purchase| purchase.get(key));
-                let upper = |key: &str| text(field(key)).map(|value| value.to_uppercase());
+                let store = text(field("store")).map(|name| Store::from_name(&name));
                 // Google Play subscriptions have base plans. Webhooks name the product
                 // `subscription:base_plan`, while this API splits the two, so join them to land
                 // on the same entitlement row. The App Store also fills in a plan for some
                 // products, but its webhooks name the product alone.
                 let plan = text(entitlement.get("product_plan_identifier"));
                 let product_id = match (product, plan) {
-                    (Some(product), Some(plan))
-                        if upper("store").as_deref() == Some("PLAY_STORE") && !product.contains(':') =>
-                    {
+                    (Some(product), Some(plan)) if store == Some(Store::PlayStore) && !product.contains(':') => {
                         Some(format!("{product}:{plan}"))
                     }
                     (product, _) => product,
@@ -93,13 +125,19 @@ impl Subscriber {
 
                 Some(SubscriberEntitlement {
                     entitlement: identifier,
-                    store: upper("store"),
-                    environment: upper("environment").or_else(|| {
-                        field("is_sandbox")
-                            .and_then(Value::as_bool)
-                            .map(|sandbox| if sandbox { "SANDBOX" } else { "PRODUCTION" }.to_owned())
-                    }),
-                    period_type: upper("period_type"),
+                    store,
+                    environment: text(field("environment"))
+                        .map(|name| Environment::from_name(&name))
+                        .or_else(|| {
+                            field("is_sandbox").and_then(Value::as_bool).map(|sandbox| {
+                                if sandbox {
+                                    Environment::Sandbox
+                                } else {
+                                    Environment::Production
+                                }
+                            })
+                        }),
+                    period_type: text(field("period_type")).map(|name| PeriodType::from_name(&name)),
                     purchased_at_ms: date(entitlement.get("purchase_date")),
                     expires_at_ms: date(entitlement.get("expires_date")),
                     grace_period_expires_at_ms: date(entitlement.get("grace_period_expires_date")),
@@ -210,9 +248,9 @@ mod tests {
         assert_eq!(subscriber.app_user_ids(), ["$RCAnonymousID:1", "42"]);
 
         let pro = subscriber.entitlements.iter().find(|e| e.entitlement == "pro").unwrap();
-        assert_eq!(pro.store.as_deref(), Some("APP_STORE"));
-        assert_eq!(pro.environment.as_deref(), Some("SANDBOX"));
-        assert_eq!(pro.period_type.as_deref(), Some("NORMAL"));
+        assert_eq!(pro.store.as_ref().map(Store::as_str), Some("APP_STORE"));
+        assert_eq!(pro.environment.as_ref().map(Environment::as_str), Some("SANDBOX"));
+        assert_eq!(pro.period_type.as_ref().map(PeriodType::as_str), Some("NORMAL"));
         assert_eq!(pro.expires_at_ms, Some(1_798_761_600_000));
 
         let lifetime = subscriber
@@ -220,8 +258,11 @@ mod tests {
             .iter()
             .find(|e| e.entitlement == "lifetime")
             .unwrap();
-        assert_eq!(lifetime.store.as_deref(), Some("STRIPE"));
-        assert_eq!(lifetime.environment.as_deref(), Some("PRODUCTION"));
+        assert_eq!(lifetime.store.as_ref().map(Store::as_str), Some("STRIPE"));
+        assert_eq!(
+            lifetime.environment.as_ref().map(Environment::as_str),
+            Some("PRODUCTION")
+        );
         assert_eq!(lifetime.expires_at_ms, None);
     }
 
@@ -248,7 +289,7 @@ mod tests {
 
         let pro = &subscriber.entitlements[0];
         assert_eq!(pro.product_id.as_deref(), Some("pro_sub:yearly"));
-        assert_eq!(pro.store.as_deref(), Some("PLAY_STORE"));
+        assert_eq!(pro.store.as_ref().map(Store::as_str), Some("PLAY_STORE"));
         assert_eq!(pro.expires_at_ms, Some(1_827_619_200_250));
         assert_eq!(subscriber.app_user_ids(), Vec::<AppUserId>::new());
     }

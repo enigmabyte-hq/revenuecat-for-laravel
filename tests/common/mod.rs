@@ -14,8 +14,8 @@ use laravel::testing::prelude::*;
 use laravel::time::Timestamp;
 use proptest::prelude::*;
 use revenuecat_for_laravel::{
-    AppUserId, AppUserIdIsUserId, Entitlement, EntitlementId, Handled, RevenueCat, RevenueCatServiceProvider,
-    Subscriber, SubscriberEntitlement, UserId, Users, Verified, WebhookEvent,
+    AppUserId, AppUserIdIsUserId, Entitlement, EntitlementId, Environment, Handled, PeriodType, RevenueCat,
+    RevenueCatServiceProvider, Store, Subscriber, SubscriberEntitlement, UserId, Users, Verified, WebhookEvent,
 };
 use serde_json::{Value, json};
 
@@ -250,15 +250,18 @@ impl From<&Entitlement> for Stored {
         Self {
             user_id: entitlement.user_id.as_str().to_owned(),
             entitlement: entitlement.entitlement.clone(),
-            store: entitlement.store.clone(),
+            store: entitlement.store.as_ref().map(ToString::to_string),
             product_id: entitlement.product_id.clone(),
-            environment: entitlement.environment.clone(),
-            period_type: entitlement.period_type.clone(),
+            environment: entitlement.environment.as_ref().map(ToString::to_string),
+            period_type: entitlement.period_type.as_ref().map(ToString::to_string),
             app_user_id: entitlement.app_user_id.clone().map(AppUserId::into_string),
             purchased_at: entitlement.purchased_at.map(Timestamp::as_millisecond),
             expires_at: entitlement.expires_at.map(Timestamp::as_millisecond),
             active: entitlement.active,
-            last_event_type: entitlement.last_event_type.clone(),
+            last_event_type: entitlement
+                .last_event_type
+                .as_ref()
+                .map_or_else(|| "SUBSCRIBER_REFRESH".to_owned(), ToString::to_string),
             last_event_id: entitlement.last_event_id.clone(),
             last_event_at: entitlement.last_event_at.as_millisecond(),
         }
@@ -498,27 +501,24 @@ fn listed(facts: &[Fact], indexes: &[usize]) -> Vec<Listed> {
 }
 
 fn subscriber(base: i64, user: usize, listed: &[Listed], at: i64) -> Subscriber {
-    Subscriber {
-        app_user_id: Some(USERS[user].to_owned()),
-        original_app_user_id: None,
-        aliases: Vec::new(),
-        entitlements: listed
-            .iter()
-            .map(
-                |&(product, entitlement, expires_in_days, grace_in_days)| SubscriberEntitlement {
-                    entitlement: Access::ALL[entitlement].identifier().to_owned(),
-                    product_id: Some(PRODUCTS[product].1.to_owned()),
-                    store: Some(PRODUCTS[product].0.to_owned()),
-                    environment: Some("PRODUCTION".to_owned()),
-                    period_type: Some("NORMAL".to_owned()),
-                    purchased_at_ms: Some(base - 40 * DAY),
-                    expires_at_ms: expires_in_days.map(|days| base + days * DAY),
-                    grace_period_expires_at_ms: grace_in_days.map(|days| base + days * DAY),
-                },
-            )
-            .collect(),
-        request_date_ms: Some(at),
-    }
+    let mut subscriber = Subscriber::default();
+    subscriber.app_user_id = Some(USERS[user].to_owned());
+    subscriber.entitlements = listed
+        .iter()
+        .map(|&(product, entitlement, expires_in_days, grace_in_days)| {
+            let mut listed = SubscriberEntitlement::new(Access::ALL[entitlement].identifier());
+            listed.product_id = Some(PRODUCTS[product].1.to_owned());
+            listed.store = Some(Store::from_name(PRODUCTS[product].0));
+            listed.environment = Some(Environment::Production);
+            listed.period_type = Some(PeriodType::Normal);
+            listed.purchased_at_ms = Some(base - 40 * DAY);
+            listed.expires_at_ms = expires_in_days.map(|days| base + days * DAY);
+            listed.grace_period_expires_at_ms = grace_in_days.map(|days| base + days * DAY);
+            listed
+        })
+        .collect();
+    subscriber.request_date_ms = Some(at);
+    subscriber
 }
 
 /// Facts, each with the environment its event names: none, one that isn't accepted, or one that
@@ -656,8 +656,8 @@ impl Sized {
         row.user_id == self.user.as_str()
             && row.entitlement == self.entitlement
             && row.product_id.as_deref() == Some(self.product.as_str())
-            && row.store.as_deref() == Some(self.store.as_str())
-            && row.period_type.as_deref() == Some(self.period_type.as_str())
+            && row.store.as_ref().map(Store::as_str) == Some(self.store.as_str())
+            && row.period_type.as_ref().map(PeriodType::as_str) == Some(self.period_type.as_str())
             && row.last_event_id.as_deref() == Some(self.id.as_str())
             && row.app_user_id.as_ref().is_some_and(|id| id == self.user.as_str())
     }

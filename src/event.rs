@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 
 use crate::ids::AppUserId;
 use crate::lengths;
+use crate::names::{CancelReason, Environment, PeriodType, Store};
 use laravel::time::Timestamp;
 
 /// The type of a webhook event. The types this package acts on each have a variant; every other
@@ -245,21 +246,20 @@ pub struct WebhookEvent {
     pub product_id: Option<String>,
     /// The entitlements the product unlocks.
     pub entitlement_ids: Vec<String>,
-    /// `APP_STORE`, `PLAY_STORE`, `STRIPE`, ..., upper case.
-    pub store: Option<String>,
-    /// `PRODUCTION` or `SANDBOX`, upper case.
-    pub environment: Option<String>,
-    /// `NORMAL`, `TRIAL`, `INTRO`, ..., upper case.
-    pub period_type: Option<String>,
+    /// The store the purchase was made in.
+    pub store: Option<Store>,
+    /// The store environment the purchase was made in.
+    pub environment: Option<Environment>,
+    /// The kind of billing period the purchase is in.
+    pub period_type: Option<PeriodType>,
     /// When the purchase was made.
     pub purchased_at_ms: Option<i64>,
     /// When the purchase stops granting access, if it ever does.
     pub expiration_at_ms: Option<i64>,
     /// When a billing grace period ends, for an event during one.
     pub grace_period_expiration_at_ms: Option<i64>,
-    /// Why a `CANCELLATION` happened, upper case: `UNSUBSCRIBE`, `BILLING_ERROR`,
-    /// `CUSTOMER_SUPPORT`, ...
-    pub cancel_reason: Option<String>,
+    /// Why a `CANCELLATION` happened.
+    pub cancel_reason: Option<CancelReason>,
     /// When RevenueCat produced the event.
     pub event_timestamp_ms: Option<i64>,
     /// The body's `api_version`, if it had one.
@@ -323,13 +323,13 @@ impl WebhookEvent {
             transferred_to: strings("transferred_to"),
             product_id: get("product_id"),
             entitlement_ids,
-            store: upper("store"),
-            environment: upper("environment"),
-            period_type: upper("period_type"),
+            store: get("store").map(|name| Store::from_name(&name)),
+            environment: get("environment").map(|name| Environment::from_name(&name)),
+            period_type: get("period_type").map(|name| PeriodType::from_name(&name)),
             purchased_at_ms: time("purchased_at_ms"),
             expiration_at_ms: time("expiration_at_ms"),
             grace_period_expiration_at_ms: time("grace_period_expiration_at_ms"),
-            cancel_reason: upper("cancel_reason"),
+            cancel_reason: get("cancel_reason").map(|name| CancelReason::from_name(&name)),
             event_timestamp_ms: time("event_timestamp_ms"),
             api_version: None,
             raw: Value::Object(event.clone()),
@@ -344,9 +344,17 @@ impl WebhookEvent {
             ("type", Some(self.event_type.as_str()), lengths::EVENT_TYPE),
             ("app_user_id", self.app_user_id.as_deref(), lengths::ID),
             ("product_id", self.product_id.as_deref(), lengths::ID),
-            ("store", self.store.as_deref(), lengths::LABEL),
-            ("environment", self.environment.as_deref(), lengths::LABEL),
-            ("period_type", self.period_type.as_deref(), lengths::LABEL),
+            ("store", self.store.as_ref().map(Store::as_str), lengths::LABEL),
+            (
+                "environment",
+                self.environment.as_ref().map(Environment::as_str),
+                lengths::LABEL,
+            ),
+            (
+                "period_type",
+                self.period_type.as_ref().map(PeriodType::as_str),
+                lengths::LABEL,
+            ),
         ];
         let entitlements = self
             .entitlement_ids
@@ -452,7 +460,7 @@ impl WebhookEvent {
             Rule::Subscription => Access::Until(expiry.ok_or(Incomplete)?),
             Rule::OneTime => expiry.map_or(Access::Forever, Access::Until),
             Rule::Cancellation => match expiry {
-                Some(expiry) if self.cancel_reason.as_deref() != Some("CUSTOMER_SUPPORT") => Access::Until(expiry),
+                Some(expiry) if self.cancel_reason != Some(CancelReason::CustomerSupport) => Access::Until(expiry),
                 expired_at => Access::Ended { expired_at },
             },
             Rule::Temporary => {
@@ -686,7 +694,7 @@ mod tests {
             "expiration_at_ms": 1_800_000_000_000_i64,
         }));
 
-        assert_eq!(refund.cancel_reason.as_deref(), Some("CUSTOMER_SUPPORT"));
+        assert_eq!(refund.cancel_reason, Some(CancelReason::CustomerSupport));
         assert!(refund.ends_access());
         assert_eq!(
             refund.access(0, true),
@@ -829,7 +837,7 @@ mod tests {
         assert_eq!(event.id, "CD489E0E-5D52-4E03-966B-A7F17788E432");
         assert_eq!(event.event_type, "RENEWAL");
         assert_eq!(event.app_user_ids(), ["42", "$RCAnonymousID:8f2"]);
-        assert_eq!(event.store.as_deref(), Some("APP_STORE"));
+        assert_eq!(event.store, Some(Store::AppStore));
         assert_eq!(event.entitlements(None), ["pro"]);
         assert_eq!(event.expiration_at_ms, Some(1_767_600_000_000));
         assert!(!event.ends_access());

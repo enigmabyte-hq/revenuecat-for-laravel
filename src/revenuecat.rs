@@ -16,14 +16,15 @@ use crate::config::RevenueCatConfig;
 use crate::event::{Access, EventType, InvalidPayload, WebhookEvent};
 use crate::ids::{AppUserId, EntitlementId, UserId};
 use crate::lengths;
+use crate::names::{Environment, PeriodType, Store};
 use crate::subscriber::Subscriber;
 use crate::users::Users;
 
 const EVENTS: &str = "revenuecat_events";
 const ENTITLEMENTS: &str = "revenuecat_entitlements";
 
-/// The `last_event_type` recorded by a refresh from RevenueCat's REST API.
-pub const SUBSCRIBER_REFRESH: &str = "SUBSCRIBER_REFRESH";
+/// The `last_event_type` stored by a refresh from RevenueCat's REST API.
+const SUBSCRIBER_REFRESH: &str = "SUBSCRIBER_REFRESH";
 
 /// How far after its arrival an event or a refresh may be dated. One dated later counts from
 /// this long after it arrived.
@@ -39,12 +40,12 @@ pub struct Entitlement {
     pub entitlement: String,
     /// The product that grants it.
     pub product_id: Option<String>,
-    /// `APP_STORE`, `PLAY_STORE`, `STRIPE`, ...
-    pub store: Option<String>,
-    /// `PRODUCTION` or `SANDBOX`.
-    pub environment: Option<String>,
-    /// `NORMAL`, `TRIAL`, `INTRO`, ...
-    pub period_type: Option<String>,
+    /// The store it was purchased in.
+    pub store: Option<Store>,
+    /// The store environment it was purchased in.
+    pub environment: Option<Environment>,
+    /// The kind of billing period it is in.
+    pub period_type: Option<PeriodType>,
     /// The app user id the newest information came for.
     pub app_user_id: Option<AppUserId>,
     /// When it was purchased.
@@ -54,8 +55,8 @@ pub struct Entitlement {
     /// `false` once an event ended it early (an `EXPIRATION`, say) or a refresh found it gone.
     /// Use [`is_active`](Self::is_active), which also checks the expiry date.
     pub active: bool,
-    /// The type of the newest event applied, or [`SUBSCRIBER_REFRESH`].
-    pub last_event_type: String,
+    /// The type of the newest event applied, `None` after a refresh.
+    pub last_event_type: Option<EventType>,
     /// The id of the newest event applied, `None` after a refresh.
     pub last_event_id: Option<String>,
     /// When RevenueCat produced the newest information applied.
@@ -97,7 +98,7 @@ impl Entitlement {
             purchased_at: None,
             expires_at: None,
             active: true,
-            last_event_type: SUBSCRIBER_REFRESH.to_owned(),
+            last_event_type: None,
             last_event_id: None,
             last_event_at: Timestamp::UNIX_EPOCH,
         }
@@ -162,7 +163,7 @@ pub enum Handled {
         /// RevenueCat's event id.
         event_id: String,
         /// The event's environment.
-        environment: Option<String>,
+        environment: Option<Environment>,
     },
     /// A subscription event that doesn't say when its access ends. The event is recorded, left
     /// unapplied, and answered with 200.
@@ -409,14 +410,15 @@ impl Row {
             user_id: UserId::new(self.user_id),
             entitlement: self.entitlement,
             product_id: self.product_id,
-            store: self.store,
-            environment: self.environment,
-            period_type: self.period_type,
+            store: self.store.map(|name| Store::from_name(&name)),
+            environment: self.environment.map(|name| Environment::from_name(&name)),
+            period_type: self.period_type.map(|name| PeriodType::from_name(&name)),
             app_user_id: self.app_user_id.map(AppUserId::new),
             purchased_at: self.purchased_at.map(time).transpose()?,
             expires_at: self.expires_at.map(time).transpose()?,
             active: self.active,
-            last_event_type: self.last_event_type,
+            last_event_type: (self.last_event_type != SUBSCRIBER_REFRESH)
+                .then(|| EventType::from_name(&self.last_event_type)),
             last_event_id: self.last_event_id,
             last_event_at: time(self.last_event_at)?,
         })
@@ -566,14 +568,7 @@ impl RevenueCat {
         let default_entitlement = self.config.default_entitlement();
         // Your users are asked before the transaction opens, so a lookup never runs while the
         // event's row is locked, and runs once however often the transaction is tried.
-        let to = self.users.find(&event.app_user_ids()).await?;
-        let previous_owners = self.previous_owners(to.as_ref(), event).await?;
-        // A transfer to a customer who isn't a user is still about the users it moved
-        // purchases away from.
-        let user_id = to.or_else(|| previous_owners.first().cloned());
-        if let Some(user_id) = &user_id {
-            storable([("user id", Some(user_id.as_str()), lengths::ID)])?;
-        }
+        let (user_id, previous_owners) = self.users_of(event).await?;
 
         db::transaction_with_attempts(self.config.transaction_attempts, async |tx| {
             let driver = tx.driver();
@@ -585,7 +580,7 @@ impl RevenueCat {
                         event_id: event.id.as_str(),
                         type: event.event_type.as_str(),
                         app_user_id: event.app_user_id.as_deref(),
-                        environment: event.environment.as_deref(),
+                        environment: event.environment.as_ref().map(Environment::as_str),
                         api_version: event.api_version.as_deref(),
                         payload: payload.as_str(),
                         received_at: received_at,
@@ -638,9 +633,9 @@ impl RevenueCat {
                     entitlement,
                     app_user_id: event.app_user_id.as_deref(),
                     product_id: event.product_id.as_deref(),
-                    store: event.store.as_deref(),
-                    environment: event.environment.as_deref(),
-                    period_type: event.period_type.as_deref(),
+                    store: event.store.as_ref().map(Store::as_str),
+                    environment: event.environment.as_ref().map(Environment::as_str),
+                    period_type: event.period_type.as_ref().map(PeriodType::as_str),
                     purchased_at: event.purchased_at_ms,
                     access,
                     event_type: event.event_type.as_str(),
@@ -691,7 +686,7 @@ impl RevenueCat {
             event_id: event.id.clone(),
             environment: event.environment.clone(),
         };
-        if !self.config.accepts_environment(event.environment.as_deref()) {
+        if !self.config.accepts_environment(event.environment.as_ref()) {
             return Err(other_environment());
         }
         let access = event
@@ -706,6 +701,19 @@ impl RevenueCat {
         }
 
         Ok(access)
+    }
+
+    /// The user an event is about, if any, and the users a `TRANSFER` moved purchases away from.
+    /// A transfer to a customer who isn't a user is still about the first of those.
+    async fn users_of(&self, event: &WebhookEvent) -> laravel::Result<(Option<UserId>, Vec<UserId>)> {
+        let to = self.users.find(&event.app_user_ids()).await?;
+        let previous_owners = self.previous_owners(to.as_ref(), event).await?;
+        let user_id = to.or_else(|| previous_owners.first().cloned());
+        if let Some(user_id) = &user_id {
+            storable([("user id", Some(user_id.as_str()), lengths::ID)])?;
+        }
+
+        Ok((user_id, previous_owners))
     }
 
     /// The users a `TRANSFER` moved purchases away from, other than the one it moved them to.
@@ -832,9 +840,17 @@ impl RevenueCat {
             storable([
                 ("entitlement", Some(entitlement.entitlement.as_str()), lengths::ID),
                 ("product", entitlement.product_id.as_deref(), lengths::ID),
-                ("store", entitlement.store.as_deref(), lengths::LABEL),
-                ("environment", entitlement.environment.as_deref(), lengths::LABEL),
-                ("period type", entitlement.period_type.as_deref(), lengths::LABEL),
+                ("store", entitlement.store.as_ref().map(Store::as_str), lengths::LABEL),
+                (
+                    "environment",
+                    entitlement.environment.as_ref().map(Environment::as_str),
+                    lengths::LABEL,
+                ),
+                (
+                    "period type",
+                    entitlement.period_type.as_ref().map(PeriodType::as_str),
+                    lengths::LABEL,
+                ),
             ])?;
         }
 
@@ -848,23 +864,22 @@ impl RevenueCat {
                 .await?;
 
             let mut expected = Vec::new();
-            for entitlement in
-                subscriber
-                    .entitlements
-                    .iter()
-                    .filter(|entitlement| match entitlement.environment.as_deref() {
-                        Some(environment) => self.config.accepts_environment(Some(environment)),
-                        None => self.config.accepts_unnamed_environment(),
-                    })
+            for entitlement in subscriber
+                .entitlements
+                .iter()
+                .filter(|entitlement| match &entitlement.environment {
+                    Some(environment) => self.config.accepts_environment(Some(environment)),
+                    None => self.config.accepts_unnamed_environment(),
+                })
             {
                 let change = Change {
                     user_id,
                     entitlement: &entitlement.entitlement,
                     app_user_id: Some(canonical),
                     product_id: entitlement.product_id.as_deref(),
-                    store: entitlement.store.as_deref(),
-                    environment: entitlement.environment.as_deref(),
-                    period_type: entitlement.period_type.as_deref(),
+                    store: entitlement.store.as_ref().map(Store::as_str),
+                    environment: entitlement.environment.as_ref().map(Environment::as_str),
+                    period_type: entitlement.period_type.as_ref().map(PeriodType::as_str),
                     purchased_at: entitlement.purchased_at_ms,
                     access: entitlement
                         .expires_at_ms_with(self.config.grace_periods)
@@ -938,7 +953,7 @@ impl RevenueCat {
         let now = laravel::now().timestamp();
         let mut entitlements = self.entitlements(user).await?;
         entitlements.retain(|entitlement| {
-            entitlement.is_active_at(now) && self.config.accepts_environment(entitlement.environment.as_deref())
+            entitlement.is_active_at(now) && self.config.accepts_environment(entitlement.environment.as_ref())
         });
 
         Ok(entitlements)
@@ -1221,7 +1236,7 @@ mod tests {
             purchased_at: None,
             expires_at: expires_at.map(time),
             active,
-            last_event_type: "RENEWAL".to_owned(),
+            last_event_type: Some(EventType::Renewal),
             last_event_id: None,
             last_event_at: time(0),
         }

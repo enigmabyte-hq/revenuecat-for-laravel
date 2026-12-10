@@ -4,6 +4,8 @@ use std::fmt;
 
 use laravel::config::Section;
 
+use crate::names::Environment;
+
 /// Settings for the package, read from the environment.
 ///
 /// Override any of them in `src/app.rs` with `config.section_mut::<RevenueCatConfig>()`.
@@ -60,38 +62,6 @@ pub struct RevenueCatConfig {
     pub transaction_attempts: u32,
 }
 
-/// A store environment purchases are made in.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Environment {
-    /// Real purchases.
-    Production,
-    /// Test purchases: the stores' sandboxes, `TestFlight`, RevenueCat's test store.
-    Sandbox,
-}
-
-impl Environment {
-    /// Every environment.
-    pub const ALL: [Self; 2] = [Self::Production, Self::Sandbox];
-
-    /// The environment RevenueCat calls by this name, in any case.
-    #[must_use]
-    pub fn from_name(name: &str) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|environment| environment.as_str().eq_ignore_ascii_case(name.trim()))
-    }
-
-    /// The environment's name, as RevenueCat writes it.
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Production => "PRODUCTION",
-            Self::Sandbox => "SANDBOX",
-        }
-    }
-}
-
 impl RevenueCatConfig {
     /// The fewest characters `REVENUECAT_WEBHOOK_AUTHORIZATION` may have.
     pub const MIN_WEBHOOK_AUTHORIZATION: usize = 32;
@@ -117,9 +87,12 @@ impl RevenueCatConfig {
         let setting = present(self.environments.as_deref()).unwrap_or("PRODUCTION");
         let mut environments = Vec::new();
         for name in setting.split(',').map(str::trim).filter(|name| !name.is_empty()) {
-            let environment = Environment::from_name(name).ok_or_else(|| {
-                format!("REVENUECAT_ENVIRONMENTS names `{name}`, which is not PRODUCTION or SANDBOX.")
-            })?;
+            let environment = Environment::from_name(name);
+            if matches!(environment, Environment::Other(_)) {
+                return Err(format!(
+                    "REVENUECAT_ENVIRONMENTS names `{name}`, which is not PRODUCTION or SANDBOX."
+                ));
+            }
             if !environments.contains(&environment) {
                 environments.push(environment);
             }
@@ -135,25 +108,24 @@ impl RevenueCatConfig {
     /// accepted here; [`accepts_unnamed_environment`](Self::accepts_unnamed_environment) says
     /// whether a purchase without one may grant access.
     #[must_use]
-    pub fn accepts_environment(&self, environment: Option<&str>) -> bool {
-        environment.is_none_or(|environment| {
-            Environment::from_name(environment).is_some_and(|environment| self.accepts(environment))
-        })
+    pub fn accepts_environment(&self, environment: Option<&Environment>) -> bool {
+        environment.is_none_or(|environment| self.accepts(environment))
     }
 
     /// Whether a purchase that doesn't say which environment it is from grants access: only when
     /// every environment does.
     #[must_use]
     pub fn accepts_unnamed_environment(&self) -> bool {
-        Environment::ALL.iter().all(|&environment| self.accepts(environment))
+        Environment::ALL.iter().all(|environment| self.accepts(environment))
     }
 
-    fn accepts(&self, environment: Environment) -> bool {
-        present(self.environments.as_deref())
-            .unwrap_or("PRODUCTION")
-            .split(',')
-            .filter_map(Environment::from_name)
-            .any(|accepted| accepted == environment)
+    fn accepts(&self, environment: &Environment) -> bool {
+        // A name RevenueCat doesn't have is never accepted, even if the setting lists it.
+        Environment::ALL.contains(environment)
+            && present(self.environments.as_deref())
+                .unwrap_or("PRODUCTION")
+                .split(',')
+                .any(|accepted| Environment::from_name(accepted) == *environment)
     }
 
     /// What is wrong with the settings, if anything: a short webhook authorization, an
@@ -261,19 +233,22 @@ mod tests {
             ..RevenueCatConfig::default()
         };
 
-        assert!(production.accepts_environment(Some("PRODUCTION")));
-        assert!(!production.accepts_environment(Some("SANDBOX")));
+        assert!(production.accepts_environment(Some(&Environment::from_name("PRODUCTION"))));
+        assert!(!production.accepts_environment(Some(&Environment::from_name("SANDBOX"))));
         assert!(production.accepts_environment(None));
-        assert!(both.accepts_environment(Some("SANDBOX")));
-        assert!(!both.accepts_environment(Some("STAGING")));
+        assert!(both.accepts_environment(Some(&Environment::from_name("SANDBOX"))));
+        assert!(!both.accepts_environment(Some(&Environment::from_name("STAGING"))));
     }
 
     #[test]
     fn environments_are_read_by_name_in_any_case() {
-        assert_eq!(Environment::from_name(" production "), Some(Environment::Production));
-        assert_eq!(Environment::from_name("Sandbox"), Some(Environment::Sandbox));
-        assert_eq!(Environment::from_name("STAGING"), None);
-        assert_eq!(Environment::from_name(""), None);
+        assert_eq!(Environment::from_name(" production "), Environment::Production);
+        assert_eq!(Environment::from_name("Sandbox"), Environment::Sandbox);
+        assert_eq!(
+            Environment::from_name("STAGING"),
+            Environment::Other("STAGING".to_owned())
+        );
+        assert_eq!(Environment::from_name(""), Environment::Other(String::new()));
         assert_eq!(Environment::Production.as_str(), "PRODUCTION");
         assert_eq!(Environment::Sandbox.as_str(), "SANDBOX");
     }
@@ -312,10 +287,10 @@ mod tests {
         assert!(!with("SANDBOX").accepts_unnamed_environment());
         assert!(with("SANDBOX,production").accepts_unnamed_environment());
         assert!(!with("PRODUCTION,STAGING").accepts_unnamed_environment());
-        assert!(with("PRODUCTION,STAGING").accepts_environment(Some("production")));
-        assert!(!with("PRODUCTION,STAGING").accepts_environment(Some("STAGING")));
-        assert!(with("SANDBOX").accepts_environment(Some("SANDBOX")));
-        assert!(!with("SANDBOX").accepts_environment(Some("PRODUCTION")));
+        assert!(with("PRODUCTION,STAGING").accepts_environment(Some(&Environment::from_name("production"))));
+        assert!(!with("PRODUCTION,STAGING").accepts_environment(Some(&Environment::from_name("STAGING"))));
+        assert!(with("SANDBOX").accepts_environment(Some(&Environment::from_name("SANDBOX"))));
+        assert!(!with("SANDBOX").accepts_environment(Some(&Environment::from_name("PRODUCTION"))));
     }
 
     #[test]
@@ -325,9 +300,9 @@ mod tests {
             ..RevenueCatConfig::default()
         };
 
-        assert!(!config(true).accepts_environment(Some("SANDBOX")));
-        assert!(config(false).accepts_environment(Some("SANDBOX")));
-        assert!(config(false).accepts_environment(Some("PRODUCTION")));
+        assert!(!config(true).accepts_environment(Some(&Environment::from_name("SANDBOX"))));
+        assert!(config(false).accepts_environment(Some(&Environment::from_name("SANDBOX"))));
+        assert!(config(false).accepts_environment(Some(&Environment::from_name("PRODUCTION"))));
     }
 
     proptest::proptest! {
@@ -342,19 +317,21 @@ mod tests {
                 environments: Some(names.join(",")),
                 ..RevenueCatConfig::default()
             };
-            let named = |environment: Environment| {
+            let named = |environment: &Environment| {
                 names.iter().any(|name| name.trim().eq_ignore_ascii_case(environment.as_str()))
             };
             let blank = names.iter().all(|name| name.is_empty());
             // An empty setting is the default.
-            let production = named(Environment::Production) || names.is_empty() || (blank && names.len() == 1);
-            let sandbox = named(Environment::Sandbox);
-            let unknown = names.iter().any(|name| !name.is_empty() && Environment::from_name(name).is_none());
+            let production = named(&Environment::Production) || names.is_empty() || (blank && names.len() == 1);
+            let sandbox = named(&Environment::Sandbox);
+            let unknown = names
+                .iter()
+                .any(|name| !name.is_empty() && matches!(Environment::from_name(name), Environment::Other(_)));
 
-            proptest::prop_assert_eq!(config.accepts_environment(Some("PRODUCTION")), production);
-            proptest::prop_assert_eq!(config.accepts_environment(Some("sandbox")), sandbox);
-            proptest::prop_assert!(!config.accepts_environment(Some("STAGING")));
-            proptest::prop_assert!(!config.accepts_environment(Some("PROD")));
+            proptest::prop_assert_eq!(config.accepts_environment(Some(&Environment::from_name("PRODUCTION"))), production);
+            proptest::prop_assert_eq!(config.accepts_environment(Some(&Environment::from_name("sandbox"))), sandbox);
+            proptest::prop_assert!(!config.accepts_environment(Some(&Environment::from_name("STAGING"))));
+            proptest::prop_assert!(!config.accepts_environment(Some(&Environment::from_name("PROD"))));
             proptest::prop_assert!(config.accepts_environment(None));
             proptest::prop_assert_eq!(config.accepts_unnamed_environment(), production && sandbox);
             match config.environments() {

@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use revenuecat_for_laravel::{Subscriber, WebhookEvent};
+use revenuecat_for_laravel::{Environment, Store, Subscriber, WebhookEvent};
 use serde_json::Value;
 
 const ANON_87C: &str = "$RCAnonymousID:87c6049c58069238dce29853916d624c";
@@ -290,8 +290,12 @@ fn every_sample_webhook_reads_as_expected() {
         assert_eq!(event.entitlement_ids, expected.entitlement_ids, "{file}");
         assert_eq!(event.expiration_at_ms, expected.expiration_at_ms, "{file}");
         assert_eq!(event.event_timestamp_ms, Some(expected.event_timestamp_ms), "{file}");
-        assert_eq!(event.store.as_deref(), expected.store, "{file}");
-        assert_eq!(event.environment.as_deref(), expected.environment, "{file}");
+        assert_eq!(event.store.as_ref().map(Store::as_str), expected.store, "{file}");
+        assert_eq!(
+            event.environment.as_ref().map(Environment::as_str),
+            expected.environment,
+            "{file}"
+        );
         assert_eq!(event.api_version.as_deref(), Some("1.0"), "{file}");
         assert!(event.is_supported(), "{file}");
     }
@@ -321,8 +325,8 @@ fn the_sample_subscriber_reads_as_expected() {
     let pro_cat = &subscriber.entitlements[0];
     assert_eq!(pro_cat.entitlement, "pro_cat");
     assert_eq!(pro_cat.product_id.as_deref(), Some("onetime"));
-    assert_eq!(pro_cat.store.as_deref(), Some("APP_STORE"));
-    assert_eq!(pro_cat.environment.as_deref(), Some("SANDBOX"));
+    assert_eq!(pro_cat.store.as_ref().map(Store::as_str), Some("APP_STORE"));
+    assert_eq!(pro_cat.environment.as_ref().map(Environment::as_str), Some("SANDBOX"));
     assert_eq!(pro_cat.period_type, None);
     assert_eq!(pro_cat.purchased_at_ms, Some(1_554_501_165_000));
     assert_eq!(pro_cat.expires_at_ms, None);

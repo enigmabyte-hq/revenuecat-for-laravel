@@ -13,7 +13,8 @@ use laravel::http::client;
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use revenuecat_for_laravel::{
-    AppUserId, Handled, InvalidPayload, Replayed, RevenueCat, UserId, Users, UsersFuture, WebhookProcessed,
+    AppUserId, EventType, Handled, InvalidPayload, Replayed, RevenueCat, Store, UserId, Users, UsersFuture,
+    WebhookProcessed,
 };
 use serde_json::{Value, json};
 
@@ -73,7 +74,7 @@ async fn a_purchase_unlocks_the_entitlement(app: Application) {
     let stored = revenuecat.entitlements(&user("42")).await.unwrap();
     assert_eq!(stored.len(), 1);
     assert_eq!(stored[0].product_id.as_deref(), Some("pro_monthly"));
-    assert_eq!(stored[0].store.as_deref(), Some("APP_STORE"));
+    assert_eq!(stored[0].store.as_ref().map(Store::as_str), Some("APP_STORE"));
     assert_eq!(stored[0].last_event_id.as_deref(), Some("e1"));
 }
 
@@ -347,7 +348,7 @@ async fn a_refresh_asks_revenuecat_and_stores_the_answer(app: Application) {
     let entitlements = revenuecat.refresh(&user("7")).await.unwrap();
 
     assert_eq!(entitlements.len(), 1);
-    assert_eq!(entitlements[0].store.as_deref(), Some("APP_STORE"));
+    assert_eq!(entitlements[0].store.as_ref().map(Store::as_str), Some("APP_STORE"));
     assert!(has_pro(&app, "7").await);
     http.assert_sent(|request| {
         request.url() == "https://api.revenuecat.com/v1/subscribers/app-7"
@@ -366,7 +367,7 @@ async fn a_refresh_turns_off_what_revenuecat_no_longer_lists(app: Application) {
 
     assert_eq!(entitlements.len(), 1);
     assert!(!entitlements[0].active);
-    assert_eq!(entitlements[0].last_event_type, "SUBSCRIBER_REFRESH");
+    assert_eq!(entitlements[0].last_event_type, None);
     assert!(!has_pro(&app, "7").await);
 }
 
@@ -602,7 +603,10 @@ async fn a_refresh_leaves_alone_what_has_already_ended(app: Application) {
 
     let entitlements = app.resolve::<RevenueCat>().await.refresh(&user("7")).await.unwrap();
 
-    let types: Vec<&str> = entitlements.iter().map(|e| e.last_event_type.as_str()).collect();
+    let types: Vec<&str> = entitlements
+        .iter()
+        .map(|e| e.last_event_type.as_ref().map_or("", EventType::as_str))
+        .collect();
     assert_eq!(types, ["EXPIRATION", "RENEWAL"]);
 }
 
@@ -734,7 +738,7 @@ async fn a_transfer_ends_access_for_the_user_it_moved_purchases_from(app: Applic
         .find(|e| e.product_id.as_deref() == Some("pro_lifetime"))
         .unwrap();
     assert!(!pro_lifetime.is_active());
-    assert_eq!(pro_lifetime.last_event_type, "TRANSFER");
+    assert_eq!(pro_lifetime.last_event_type, Some(EventType::Transfer));
     // Bought under another app user id, which the transfer doesn't name.
     assert!(has_pro(&app, "42").await);
 }
@@ -1201,7 +1205,7 @@ async fn a_transfer_leaves_alone_what_had_already_ended(app: Application) {
         .entitlements(&user("42"))
         .await
         .unwrap();
-    assert_eq!(stored[0].last_event_type, "EXPIRATION");
+    assert_eq!(stored[0].last_event_type, Some(EventType::Expiration));
     assert_eq!(stored[0].last_event_id.as_deref(), Some("e2"));
 }
 
@@ -1294,7 +1298,10 @@ async fn an_expiration_ends_only_a_temporary_grant_of_the_same_entitlement(app: 
     assert!(revenuecat.has_active(&user("42"), Access::AdsFree).await.unwrap());
     assert!(has_pro(&app, "42").await);
     let stored = revenuecat.entitlements(&user("42")).await.unwrap();
-    let types: Vec<&str> = stored.iter().map(|e| e.last_event_type.as_str()).collect();
+    let types: Vec<&str> = stored
+        .iter()
+        .map(|e| e.last_event_type.as_ref().map_or("", EventType::as_str))
+        .collect();
     assert_eq!(
         types,
         ["TEMPORARY_ENTITLEMENT_GRANT", "NON_RENEWING_PURCHASE", "EXPIRATION"]
@@ -1482,5 +1489,33 @@ async fn your_users_are_asked_before_the_event_is_recorded(app: Application) {
 
     assert_eq!(RECORDED_WHEN_ASKED.load(std::sync::atomic::Ordering::SeqCst), 0);
     assert_eq!(count("revenuecat_events").await, 1);
+    assert!(has_pro(&app, "42").await);
+}
+
+#[laravel::test(app = create)]
+async fn a_store_and_a_period_this_release_does_not_know_keep_their_names(app: Application) {
+    let now = now_ms();
+    let mut event = purchase("e1", "INITIAL_PURCHASE", "42", now, Some(FAR));
+    event["store"] = json!("corner_shop");
+    event["period_type"] = json!("Leap_Year");
+
+    deliver(&app, &event)
+        .await
+        .assert_ok()
+        .assert_json_path("status", "processed");
+
+    let stored = app
+        .resolve::<RevenueCat>()
+        .await
+        .entitlements(&user("42"))
+        .await
+        .unwrap();
+    assert_eq!(stored[0].store, Some(Store::Other("CORNER_SHOP".to_owned())));
+    assert_eq!(stored[0].period_type.as_ref().unwrap(), "LEAP_YEAR");
+    assert_eq!(
+        stored[0].environment,
+        Some(revenuecat_for_laravel::Environment::Production)
+    );
+    assert_eq!(stored[0].last_event_type, Some(EventType::InitialPurchase));
     assert!(has_pro(&app, "42").await);
 }
