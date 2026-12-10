@@ -1538,6 +1538,51 @@ mod tests {
         assert!(!service(Some("Bearer s3cret")).authorized(Some("Bearer s3cret")));
     }
 
+    #[test]
+    fn a_header_set_as_both_the_current_and_the_previous_one_is_authorized() {
+        let both = RevenueCat::new(
+            RevenueCatConfig {
+                webhook_authorization: Some(SECRET.to_owned()),
+                webhook_authorization_previous: Some(format!(" {SECRET} ")),
+                ..RevenueCatConfig::default()
+            },
+            AppUserIdIsUserId,
+        )
+        .unwrap();
+
+        assert!(both.authorized(Some(SECRET)));
+        assert!(!both.authorized(Some(&SECRET.to_lowercase())));
+    }
+
+    proptest::proptest! {
+        /// A header is authorized exactly when it is one of the configured ones, whichever
+        /// settings hold them and whether or not they hold the same one.
+        #[test]
+        fn a_header_is_authorized_exactly_when_it_is_a_configured_one(
+            current in proptest::option::weighted(0.9, 0_usize..2),
+            previous in proptest::option::of(0_usize..2),
+            given in proptest::option::weighted(0.9, 0_usize..3),
+            padded in proptest::bool::ANY,
+        ) {
+            let header = |index: usize| format!("Bearer {}", index.to_string().repeat(32));
+            let service = RevenueCat::new(
+                RevenueCatConfig {
+                    webhook_authorization: current.map(header),
+                    webhook_authorization_previous: previous.map(header),
+                    ..RevenueCatConfig::default()
+                },
+                AppUserIdIsUserId,
+            )
+            .unwrap();
+            let sent = given.map(|index| if padded { format!(" {}\t", header(index)) } else { header(index) });
+
+            proptest::prop_assert_eq!(
+                service.authorized(sent.as_deref()),
+                given.is_some() && (given == current || given == previous)
+            );
+        }
+    }
+
     const SECRET: &str = "Bearer 0123456789abcdef0123456789ABCDEF";
 
     #[test]
