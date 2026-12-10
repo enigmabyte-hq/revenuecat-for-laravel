@@ -856,3 +856,40 @@ async fn pruning_deletes_only_events_applied_long_ago(app: Application) {
 
     assert_eq!(count("revenuecat_events").await, 2);
 }
+
+#[laravel::test(app = create)]
+async fn a_transfer_to_a_customer_who_is_not_a_user_ends_the_previous_owners_access(app: Application) {
+    let events = event::fake();
+    let now = now_ms();
+    deliver(&app, &lifetime("e1", "NON_RENEWING_PURCHASE", "42", now - DAY)).await;
+
+    let transfer = json!({
+        "id": "e2",
+        "type": "TRANSFER",
+        "environment": "PRODUCTION",
+        "transferred_from": ["42"],
+        "transferred_to": ["$RCAnonymousID:new"],
+        "event_timestamp_ms": now - 1,
+    });
+    deliver(&app, &transfer).await.assert_json_path("status", "processed");
+
+    assert!(!has_pro(&app, "42").await);
+    events.assert_dispatched_where::<WebhookProcessed>(|event| {
+        event.event.id == "e2" && event.user_id == "42" && event.entitlements.len() == 1
+    });
+    deliver(&app, &transfer).await.assert_json_path("status", "duplicate");
+}
+
+#[laravel::test(app = create)]
+async fn a_transfer_between_customers_who_are_not_users_is_left_unapplied(app: Application) {
+    let transfer = json!({
+        "id": "e1",
+        "type": "TRANSFER",
+        "transferred_from": ["$RCAnonymousID:old"],
+        "transferred_to": ["$RCAnonymousID:new"],
+        "event_timestamp_ms": now_ms() - 1,
+    });
+
+    deliver(&app, &transfer).await.assert_json_path("status", "ignored");
+    deliver(&app, &transfer).await.assert_json_path("status", "ignored");
+}

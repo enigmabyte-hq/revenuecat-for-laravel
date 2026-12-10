@@ -169,7 +169,8 @@ impl Handled {
 pub struct WebhookProcessed {
     /// The event.
     pub event: WebhookEvent,
-    /// Your user id.
+    /// Your user id. For a `TRANSFER` to a customer who isn't one of your users, the first user
+    /// it moved purchases away from.
     pub user_id: UserId,
     /// The entitlements the event touched, as stored afterwards. For a `TRANSFER`, the previous
     /// owners' entitlements it ended.
@@ -462,7 +463,11 @@ impl RevenueCat {
                 return Ok(left);
             }
 
-            let Some(user_id) = self.users.find(&event.app_user_ids()).await? else {
+            let to = self.users.find(&event.app_user_ids()).await?;
+            let previous_owners = self.previous_owners(to.as_ref(), event).await?;
+            // A transfer to a customer who isn't a user is still about the users it moved
+            // purchases away from.
+            let Some(user_id) = to.or_else(|| previous_owners.first().cloned()) else {
                 return Ok(Handled::Ignored {
                     event_id: event.id.clone(),
                 });
@@ -495,9 +500,7 @@ impl RevenueCat {
                 }
                 keys.push(key);
             }
-            if event.event_type == "TRANSFER" {
-                keys.extend(self.end_transferred(&user_id, event, at).await?);
-            }
+            keys.extend(end_transferred(&previous_owners, event, at).await?);
 
             row.update(values! { processed_at: now_ms() }).await?;
             let entitlements = rows_by_key(&keys).await?;
@@ -539,37 +542,23 @@ impl RevenueCat {
         None
     }
 
-    /// End what a `TRANSFER` took from the users it moved purchases away from: their entitlements
-    /// last heard of under one of the app user ids it names. The user it moved them to keeps
-    /// theirs.
-    async fn end_transferred(&self, to: &UserId, event: &WebhookEvent, at: i64) -> laravel::Result<Vec<String>> {
-        let mut keys = Vec::new();
-        let mut from_users: Vec<UserId> = Vec::new();
+    /// The users a `TRANSFER` moved purchases away from, other than the one it moved them to.
+    /// No other event has any.
+    async fn previous_owners(&self, to: Option<&UserId>, event: &WebhookEvent) -> laravel::Result<Vec<UserId>> {
+        let mut owners: Vec<UserId> = Vec::new();
+        if event.event_type != "TRANSFER" {
+            return Ok(owners);
+        }
         for id in &event.transferred_from {
             if let Some(from) = self.users.find(&[AppUserId::new(id.as_str())]).await?
-                && from != *to
-                && !from_users.contains(&from)
+                && Some(&from) != to
+                && !owners.contains(&from)
             {
-                from_users.push(from);
+                owners.push(from);
             }
         }
-        for from in &from_users {
-            keys.extend(
-                end(
-                    from.as_str(),
-                    |row| {
-                        row.app_user_id
-                            .as_deref()
-                            .is_some_and(|id| event.transferred_from.iter().any(|from| from == id))
-                    },
-                    event,
-                    at,
-                )
-                .await?,
-            );
-        }
 
-        Ok(keys)
+        Ok(owners)
     }
 
     /// Ask RevenueCat's REST API for a user's entitlements and store what it says, turning off
@@ -813,6 +802,29 @@ async fn end(
     }
 
     Ok(ended)
+}
+
+/// End what a `TRANSFER` took from the users it moved purchases away from: their entitlements
+/// last heard of under one of the app user ids it names.
+async fn end_transferred(previous_owners: &[UserId], event: &WebhookEvent, at: i64) -> laravel::Result<Vec<String>> {
+    let mut keys = Vec::new();
+    for from in previous_owners {
+        keys.extend(
+            end(
+                from.as_str(),
+                |row| {
+                    row.app_user_id
+                        .as_deref()
+                        .is_some_and(|id| event.transferred_from.iter().any(|from| from == id))
+                },
+                event,
+                at,
+            )
+            .await?,
+        );
+    }
+
+    Ok(keys)
 }
 
 /// End a user's temporary grant of an entitlement that the store never confirmed, when its
