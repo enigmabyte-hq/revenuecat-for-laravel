@@ -542,13 +542,6 @@ impl Change<'_> {
 }
 
 impl RevenueCat {
-    /// The table of recorded webhook events, for queries of your own. Its columns can change
-    /// between releases.
-    pub const EVENTS_TABLE: &'static str = EVENTS;
-    /// The table of entitlements, for queries of your own. Its columns can change between
-    /// releases.
-    pub const ENTITLEMENTS_TABLE: &'static str = ENTITLEMENTS;
-
     /// A service with these settings and users. The provider builds one for you; this is for
     /// applications that wire things up themselves. Fails on the settings that stop an
     /// application with the provider from booting: a short webhook authorization, an environment
@@ -820,10 +813,8 @@ impl RevenueCat {
         self.apply_subscriber(user_id, &app_user_id, &subscriber).await
     }
 
-    /// Ask RevenueCat's REST API what it knows about a customer, without storing anything.
-    /// Needs `REVENUECAT_SECRET_KEY`. [`apply_subscriber`](Self::apply_subscriber) stores the
-    /// answer for one of your users, and [`refresh`](Self::refresh) does both.
-    pub async fn subscriber(&self, app_user_id: &AppUserId) -> laravel::Result<Subscriber> {
+    /// Ask RevenueCat's REST API what it knows about a customer.
+    async fn subscriber(&self, app_user_id: &AppUserId) -> laravel::Result<Subscriber> {
         let secret_key = self
             .config
             .secret_key()

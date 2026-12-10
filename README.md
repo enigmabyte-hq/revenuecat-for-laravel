@@ -11,7 +11,7 @@ Not affiliated with or endorsed by RevenueCat, Inc.
 > This is a package for **Laravel for Rust** (the `laravel-rust` crate, in beta), not for PHP Laravel. Until 1.0 its API may change between minor versions.
 
 ```rust
-if revenuecat.has_active(&UserId::from_key(user.id), Access::Pro).await? {
+if revenuecat.has_active(&UserId::new(user.id.to_string()), Access::Pro).await? {
     // Show the pro features.
 }
 ```
@@ -59,7 +59,7 @@ REVENUECAT_SECRET_KEY=sk_...
 | `REVENUECAT_GRACE_PERIODS` | `true` | Whether a billing grace period keeps access past the expiry. `false` ends access at the expiry. |
 | `REVENUECAT_WEBHOOK_PATH` | `/revenuecat/webhook` | Inside your `api` route group. |
 | `REVENUECAT_WEBHOOK_ROUTE` | `true` | `false` to serve the webhook from a route of your own with `handle_webhook`. |
-| `REVENUECAT_SECRET_KEY` | none | A secret API key, for `refresh` and `subscriber`. |
+| `REVENUECAT_SECRET_KEY` | none | A secret API key, for `refresh`. |
 | `REVENUECAT_API_URL` | `https://api.revenuecat.com` | Where the REST API is. Must begin with `https://` in production, and with `http://` or `https://` elsewhere, or the application doesn't boot. |
 | `REVENUECAT_KEEP_SUBSCRIBER_ATTRIBUTES` | `false` | Whether recorded events keep the `subscriber_attributes` RevenueCat sends, such as email addresses. |
 | `REVENUECAT_PRUNE` | `true` | Whether `revenuecat:prune` runs daily on your schedule. |
@@ -67,19 +67,7 @@ REVENUECAT_SECRET_KEY=sk_...
 
 ## Your users
 
-Your app logs in to RevenueCat with an app user id. `AppUserIdIsUserId` takes that id to be your user id, and ignores RevenueCat's anonymous ids. To take only ids of users that exist, give it a check:
-
-```rust
-let users = AppUserIdIsUserId::when(|user_id| {
-    Box::pin(async move {
-        // Look the user up in your users table.
-        Ok(user_id.as_str().parse::<i64>().is_ok())
-    })
-});
-providers.add(RevenueCatServiceProvider::new(users));
-```
-
-If your app user ids aren't your user ids, implement `Users` and give the provider yours:
+Your app logs in to RevenueCat with an app user id. `AppUserIdIsUserId` takes that id to be your user id, and ignores RevenueCat's anonymous ids. If yours differ, or you want to check that the user exists, implement `Users` and give the provider yours:
 
 ```rust
 providers.add(RevenueCatServiceProvider::new(ByPublicId));
@@ -110,14 +98,13 @@ revenuecat_for_laravel::entitlements! {
 
 ```rust
 let revenuecat: Inject<RevenueCat>;
-let user = UserId::from_key(user.id);
+let user = UserId::new(user.id.to_string());
 
 revenuecat.has_active(&user, Access::Pro).await?;   // bool
 revenuecat.active::<Access>(&user).await?;          // Vec<Access> that grant access now
 revenuecat.active_entitlements(&user).await?;       // the rows behind them
 revenuecat.entitlements(&user).await?;              // everything stored, with store, product and expiry
 revenuecat.refresh(&user).await?;                   // ask RevenueCat, then store its answer
-revenuecat.subscriber(&app_user_id).await?;         // ask RevenueCat, and store nothing
 revenuecat.forget(&user).await?;                    // delete everything stored for the user
 ```
 
@@ -125,7 +112,7 @@ An `Entitlement` row has two checks. `entitlement.is_current()` says it has neit
 
 `store`, `environment`, `period_type`, `cancel_reason` and the event type are enums (`Store`, `Environment`, `PeriodType`, `CancelReason`, `EventType`). Each has an `Other(String)` for a name this release doesn't know, and compares with a `&str`, so `entitlement.store == Some(Store::AppStore)` and `event.event_type == "RENEWAL"` both work.
 
-`forget` is for when an account is deleted: it deletes the user's entitlements and the recorded events applied for them or naming their app user ids, and returns how many of each. RevenueCat's own records are not touched. For queries of your own, the tables are `RevenueCat::ENTITLEMENTS_TABLE` and `RevenueCat::EVENTS_TABLE`; their columns can change between releases.
+`forget` is for when an account is deleted: it deletes the user's entitlements and the recorded events applied for them or naming their app user ids, and returns how many of each. RevenueCat's own records are not touched.
 
 A cancelled subscription keeps access until its expiry date. So does a paused one, until RevenueCat sends the `EXPIRATION`, which ends access at once. A `CANCELLATION` whose `cancel_reason` is `CUSTOMER_SUPPORT`, or that has no expiry, ends access at once (RevenueCat sends these for refunds), and a `REFUND_REVERSED` gives it back. Only a one-time purchase (`NON_RENEWING_PURCHASE`) can give access with no end: a subscription event without an expiry is recorded, answered with `incomplete` and left unapplied. A `TEMPORARY_ENTITLEMENT_GRANT` lasts a day at most, or until an `EXPIRATION` says the store didn't confirm it, and a billing grace period keeps access until it ends, unless `REVENUECAT_GRACE_PERIODS` is `false`. A `TRANSFER` ends what the users it moved purchases away from had under the app user ids it names, whether or not the customer it moved them to is one of your users. The user it moved them to gets them with the next event, or when you refresh them. Other events that aren't about entitlements, such as `TEST` or `EXPERIMENT_ENROLLMENT`, are recorded but unlock nothing.
 
@@ -150,8 +137,6 @@ pub async fn welcome_to_pro(event: Event<WebhookProcessed>) -> laravel::Result<(
 Listeners run after the event is marked applied. If one fails, the delivery is answered with an error, RevenueCat's retry is a duplicate, and the next `revenuecat:replay` dispatches the event again with `replayed` set, to every listener, including those that finished the first time. Keep listeners to quick steps that can run twice, and push work that can fail, such as sending an email, onto your queue as a job, which retries it.
 
 To test a listener, build what it receives with `WebhookProcessed::new(event, user_id, entitlements)`, `Entitlement::new(user_id, Access::Pro)` and `WebhookEvent::from_event` on a JSON object.
-
-A `WebhookEvent` also gives the purchase's `transaction_id()`, `original_transaction_id()`, `price()`, `price_in_purchased_currency()`, `currency()`, `country_code()`, `presented_offering_id()` and `is_family_share()`.
 
 When RevenueCat moves purchases between users (`TRANSFER`), refresh the user it moved them to from a listener, so they have access before their next renewal. When the customer it moved them to isn't one of your users, `user_id` is the first user it moved them away from.
 

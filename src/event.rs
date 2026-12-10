@@ -417,62 +417,6 @@ impl WebhookEvent {
         self.event_type.changes_entitlements()
     }
 
-    /// The store's id for this transaction.
-    #[must_use]
-    pub fn transaction_id(&self) -> Option<&str> {
-        self.raw_text("transaction_id")
-    }
-
-    /// The store's id for the first transaction of this purchase, which its renewals share.
-    #[must_use]
-    pub fn original_transaction_id(&self) -> Option<&str> {
-        self.raw_text("original_transaction_id")
-    }
-
-    /// The price in US dollars, zero for a trial and negative for a refund.
-    #[must_use]
-    pub fn price(&self) -> Option<f64> {
-        self.raw.get("price").and_then(Value::as_f64)
-    }
-
-    /// The price in the currency the customer paid in, which [`currency`](Self::currency) names.
-    #[must_use]
-    pub fn price_in_purchased_currency(&self) -> Option<f64> {
-        self.raw.get("price_in_purchased_currency").and_then(Value::as_f64)
-    }
-
-    /// The ISO 4217 code of the currency the customer paid in.
-    #[must_use]
-    pub fn currency(&self) -> Option<&str> {
-        self.raw_text("currency")
-    }
-
-    /// The ISO 3166 code of the customer's storefront country.
-    #[must_use]
-    pub fn country_code(&self) -> Option<&str> {
-        self.raw_text("country_code")
-    }
-
-    /// The offering the customer was shown when they purchased.
-    #[must_use]
-    pub fn presented_offering_id(&self) -> Option<&str> {
-        self.raw_text("presented_offering_id")
-    }
-
-    /// Whether the customer has this purchase through family sharing.
-    #[must_use]
-    pub fn is_family_share(&self) -> Option<bool> {
-        self.raw.get("is_family_share").and_then(Value::as_bool)
-    }
-
-    fn raw_text(&self, key: &str) -> Option<&str> {
-        self.raw
-            .get(key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-    }
-
     /// The expiry, or the end of a later billing grace period where those count.
     fn expiry(&self, grace_periods: bool) -> Option<i64> {
         let grace = self.grace_period_expiration_at_ms.filter(|_| grace_periods);

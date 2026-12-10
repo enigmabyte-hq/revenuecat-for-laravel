@@ -39,7 +39,7 @@ pub use names::{CancelReason, Environment, PeriodType, Store};
 pub use provider::RevenueCatServiceProvider;
 pub use revenuecat::{Entitlement, Forgotten, Handled, MAX_EARLY_MS, Replayed, RevenueCat, Verified, WebhookProcessed};
 pub use subscriber::{Subscriber, SubscriberEntitlement};
-pub use users::{AppUserIdIsUserId, ExistingUserIds, Users, UsersFuture};
+pub use users::{AppUserIdIsUserId, Users, UsersFuture};
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write;

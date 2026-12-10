@@ -1562,8 +1562,8 @@ async fn forgetting_a_user_deletes_their_entitlements_and_events(app: Applicatio
     assert_eq!(revenuecat.entitlements(&user("42")).await.unwrap(), Vec::new());
     assert!(has_pro(&app, "43").await);
     assert!(has_pro(&app, "420").await);
-    assert_eq!(count(RevenueCat::EVENTS_TABLE).await, 2);
-    assert_eq!(count(RevenueCat::ENTITLEMENTS_TABLE).await, 2);
+    assert_eq!(count("revenuecat_events").await, 2);
+    assert_eq!(count("revenuecat_entitlements").await, 2);
 
     let again = revenuecat.forget(&user("42")).await.unwrap();
     assert_eq!((again.entitlements, again.events), (0, 0));
@@ -1599,58 +1599,6 @@ async fn forgetting_a_user_leaves_one_whose_id_differs_only_in_case(app: Applica
     assert_eq!((forgotten.entitlements, forgotten.events), (1, 1));
     assert!(!has_pro(&app, "abc").await);
     assert!(has_pro(&app, "ABC").await);
-}
-
-#[laravel::test(app = with_prefixed_users)]
-async fn a_subscriber_can_be_fetched_without_storing_it(app: Application) {
-    let http = client::fake().with(
-        "api.revenuecat.com/v1/subscribers/*",
-        subscriber_response(
-            now_ms(),
-            &json!({ "pro": { "product_identifier": "pro_monthly", "expires_date": "2999-01-01T00:00:00Z" } }),
-        ),
-    );
-    let revenuecat = app.resolve::<RevenueCat>().await;
-
-    let subscriber = revenuecat.subscriber(&AppUserId::new("app-7")).await.unwrap();
-
-    assert_eq!(subscriber.entitlements.len(), 1);
-    assert_eq!(subscriber.entitlements[0].entitlement, "pro");
-    assert_eq!(subscriber.entitlements[0].store, Some(Store::AppStore));
-    assert_eq!(count("revenuecat_entitlements").await, 0);
-    http.assert_sent(|request| request.url() == "https://api.revenuecat.com/v1/subscribers/app-7");
-
-    let stored = revenuecat
-        .apply_subscriber(&user("7"), &AppUserId::new("app-7"), &subscriber)
-        .await
-        .unwrap();
-    assert_eq!(stored.len(), 1);
-    assert!(has_pro(&app, "7").await);
-}
-
-fn with_users_that_exist() -> Application {
-    configure_with(revenuecat_for_laravel::AppUserIdIsUserId::when(|user_id| {
-        Box::pin(async move { Ok(user_id.as_str().len() == 2) })
-    }))
-    .create()
-}
-
-#[laravel::test(app = with_users_that_exist)]
-async fn only_the_ids_the_check_accepts_are_users(app: Application) {
-    let now = now_ms();
-
-    deliver(&app, &purchase("e1", "INITIAL_PURCHASE", "ghost", now, Some(FAR)))
-        .await
-        .assert_json_path("status", "ignored");
-    // The second of its ids is the first the check accepts.
-    let mut event = purchase("e2", "INITIAL_PURCHASE", "ghost", now, Some(FAR));
-    event["aliases"] = json!(["$RCAnonymousID:ab", "phantom", "42", "43"]);
-    deliver(&app, &event).await.assert_json_path("status", "processed");
-
-    assert!(has_pro(&app, "42").await);
-    assert!(!has_pro(&app, "43").await);
-    assert!(!has_pro(&app, "ghost").await);
-    assert_eq!(count("revenuecat_entitlements").await, 1);
 }
 
 static LISTENER_FAILS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1792,11 +1740,27 @@ async fn subscriber_attributes_are_stored_where_they_are_kept() {
 
 static LATE_WITHOUT_AN_ID_SIGNED_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Knows a customer by their app user id, once they have signed up.
+struct SignsUpLater;
+
+impl Users for SignsUpLater {
+    fn find<'a>(&'a self, app_user_ids: &'a [AppUserId]) -> UsersFuture<'a, Option<UserId>> {
+        let signed_up = LATE_WITHOUT_AN_ID_SIGNED_UP.load(std::sync::atomic::Ordering::SeqCst);
+        let found = app_user_ids
+            .iter()
+            .find(|id| signed_up && !id.is_anonymous())
+            .map(|id| user(id.as_str()));
+
+        Box::pin(async move { Ok(found) })
+    }
+
+    fn app_user_id<'a>(&'a self, user_id: &'a UserId) -> UsersFuture<'a, AppUserId> {
+        Box::pin(async move { Ok(AppUserId::new(user_id.as_str())) })
+    }
+}
+
 fn with_a_sign_up_still_to_come() -> Application {
-    configure_with(revenuecat_for_laravel::AppUserIdIsUserId::when(|_| {
-        Box::pin(async { Ok(LATE_WITHOUT_AN_ID_SIGNED_UP.load(std::sync::atomic::Ordering::SeqCst)) })
-    }))
-    .create()
+    configure_with(SignsUpLater).create()
 }
 
 #[laravel::test(app = with_a_sign_up_still_to_come)]
