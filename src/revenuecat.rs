@@ -364,7 +364,26 @@ impl Replayed {
     }
 }
 
+/// What [`RevenueCat::forget`] deleted.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Forgotten {
+    /// Entitlements deleted.
+    pub entitlements: u64,
+    /// Recorded webhook events deleted.
+    pub events: u64,
+}
+
 const REPLAY_BATCH: u64 = 500;
+/// How many rows one statement names when deleting by key.
+const DELETE_BATCH: usize = 500;
+
+#[derive(db::FromRow)]
+struct OwnedEvent {
+    id: i64,
+    user_id: Option<String>,
+    app_user_id: Option<String>,
+}
 
 #[derive(db::FromRow)]
 struct Unapplied {
@@ -510,6 +529,13 @@ impl Change<'_> {
 }
 
 impl RevenueCat {
+    /// The table of recorded webhook events, for queries of your own. Its columns can change
+    /// between releases.
+    pub const EVENTS_TABLE: &'static str = EVENTS;
+    /// The table of entitlements, for queries of your own. Its columns can change between
+    /// releases.
+    pub const ENTITLEMENTS_TABLE: &'static str = ENTITLEMENTS;
+
     /// A service with these settings and users. The provider builds one for you; this is for
     /// applications that wire things up themselves.
     pub fn new(config: RevenueCatConfig, users: impl Users) -> Self {
@@ -654,7 +680,8 @@ impl RevenueCat {
             }
             keys.extend(end_transferred(&previous_owners, event, at).await?);
 
-            row.update(values! { processed_at: now_ms() }).await?;
+            row.update(values! { processed_at: now_ms(), user_id: user_id.as_str() })
+                .await?;
             let entitlements = rows_by_key(&keys).await?;
 
             WebhookProcessed {
@@ -743,11 +770,20 @@ impl RevenueCat {
     /// any this user had under the same app user ids that RevenueCat no longer lists. Needs
     /// `REVENUECAT_SECRET_KEY`. Returns all the user's entitlements afterwards.
     pub async fn refresh(&self, user_id: &UserId) -> laravel::Result<Vec<Entitlement>> {
+        let app_user_id = self.users.app_user_id(user_id).await?;
+        let subscriber = self.subscriber(&app_user_id).await?;
+
+        self.apply_subscriber(user_id, &app_user_id, &subscriber).await
+    }
+
+    /// Ask RevenueCat's REST API what it knows about a customer, without storing anything.
+    /// Needs `REVENUECAT_SECRET_KEY`. [`apply_subscriber`](Self::apply_subscriber) stores the
+    /// answer for one of your users, and [`refresh`](Self::refresh) does both.
+    pub async fn subscriber(&self, app_user_id: &AppUserId) -> laravel::Result<Subscriber> {
         let secret_key = self
             .config
             .secret_key()
             .ok_or_else(|| laravel::abort_with(500, "revenuecat-for-laravel: REVENUECAT_SECRET_KEY is not set."))?;
-        let app_user_id = self.users.app_user_id(user_id).await?;
         let url = format!(
             "{}/v1/subscribers/{{app_user_id}}",
             self.config.api_url.trim_end_matches('/')
@@ -760,10 +796,70 @@ impl RevenueCat {
             .ensure_successful()
             .await?
             .json()?;
-        let subscriber = Subscriber::from_response(&response)
-            .ok_or_else(|| laravel::abort_with(502, "RevenueCat answered without a subscriber."))?;
+        Subscriber::from_response(&response)
+            .ok_or_else(|| laravel::abort_with(502, "RevenueCat answered without a subscriber."))
+    }
 
-        self.apply_subscriber(user_id, &app_user_id, &subscriber).await
+    /// Delete everything stored for one of your users, for when their account is deleted: their
+    /// entitlements, and the recorded events that were applied for them or that name one of
+    /// their app user ids (the one [`Users::app_user_id`] gives, and those their entitlements
+    /// were last heard of under). RevenueCat's own records are not touched. A later event for
+    /// the same customer is applied as usual, so stop finding the user in your [`Users`] first.
+    pub async fn forget(&self, user: &UserId) -> laravel::Result<Forgotten> {
+        let user_id = user.as_str();
+        let app_user_id = self.users.app_user_id(user).await?;
+
+        db::transaction_with_attempts(self.config.transaction_attempts, async |_| {
+            // SQLite can't turn a read lock into a write lock once another writer is waiting, so
+            // take the write lock first.
+            db::table(ENTITLEMENTS)
+                .filter(col("user_id").eq(user_id))
+                .update(values! { active: col("active") })
+                .await?;
+            let rows: Vec<Row> = db::table(ENTITLEMENTS)
+                .filter(col("user_id").eq(user_id))
+                .lock_for_update()
+                .get()
+                .await?;
+
+            // Text comparison in the database may ignore case; ids must match exactly.
+            let mut known = vec![app_user_id.as_str().to_owned()];
+            let mut keys = Vec::new();
+            for row in rows.into_iter().filter(|row| row.user_id == user_id) {
+                known.extend(row.app_user_id.filter(|id| !known.contains(id)));
+                keys.push(row.entitlement_key);
+            }
+
+            let events: Vec<OwnedEvent> = db::table(EVENTS)
+                .select(["id", "user_id", "app_user_id"])
+                .filter(col("user_id").eq(user_id) | col("app_user_id").is_in(&known))
+                .get()
+                .await?;
+            let ids: Vec<i64> = events
+                .into_iter()
+                .filter(|event| match &event.user_id {
+                    Some(applied_for) => applied_for == user_id,
+                    None => event.app_user_id.as_ref().is_some_and(|id| known.contains(id)),
+                })
+                .map(|event| event.id)
+                .collect();
+
+            let mut forgotten = Forgotten::default();
+            for keys in keys.chunks(DELETE_BATCH) {
+                let deleted = db::table(ENTITLEMENTS)
+                    .filter(col("entitlement_key").is_in(keys))
+                    .delete()
+                    .await?;
+                forgotten.entitlements = forgotten.entitlements.saturating_add(deleted);
+            }
+            for ids in ids.chunks(DELETE_BATCH) {
+                let deleted = db::table(EVENTS).filter(col("id").is_in(ids)).delete().await?;
+                forgotten.events = forgotten.events.saturating_add(deleted);
+            }
+
+            Ok(forgotten)
+        })
+        .await
     }
 
     /// Apply every recorded event that hasn't been applied yet, oldest first: events for

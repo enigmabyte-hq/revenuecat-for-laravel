@@ -52,6 +52,55 @@ pub trait Users: Send + Sync + 'static {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AppUserIdIsUserId;
 
+impl AppUserIdIsUserId {
+    /// The same, for the ids `exists` says are your users: the first app user id it accepts is
+    /// the user, and a customer none of whose ids it accepts is not one of your users.
+    ///
+    /// ```
+    /// use revenuecat_for_laravel::{AppUserIdIsUserId, RevenueCatServiceProvider};
+    ///
+    /// let users = AppUserIdIsUserId::when(|user_id| {
+    ///     Box::pin(async move {
+    ///         // Look the user up in your users table.
+    ///         Ok(user_id.as_str().parse::<i64>().is_ok())
+    ///     })
+    /// });
+    /// let provider = RevenueCatServiceProvider::new(users);
+    /// ```
+    pub fn when<F>(exists: F) -> ExistingUserIds<F>
+    where
+        F: for<'a> Fn(&'a UserId) -> UsersFuture<'a, bool> + Send + Sync + 'static,
+    {
+        ExistingUserIds(exists)
+    }
+}
+
+/// [`AppUserIdIsUserId`] for the ids a check accepts. [`AppUserIdIsUserId::when`] makes one.
+#[derive(Clone, Copy)]
+pub struct ExistingUserIds<F>(F);
+
+impl<F> Users for ExistingUserIds<F>
+where
+    F: for<'a> Fn(&'a UserId) -> UsersFuture<'a, bool> + Send + Sync + 'static,
+{
+    fn find<'a>(&'a self, app_user_ids: &'a [AppUserId]) -> UsersFuture<'a, Option<UserId>> {
+        Box::pin(async move {
+            for id in app_user_ids.iter().filter(|id| !id.is_anonymous()) {
+                let user_id = UserId::new(id.as_str());
+                if (self.0)(&user_id).await? {
+                    return Ok(Some(user_id));
+                }
+            }
+
+            Ok(None)
+        })
+    }
+
+    fn app_user_id<'a>(&'a self, user_id: &'a UserId) -> UsersFuture<'a, AppUserId> {
+        AppUserIdIsUserId.app_user_id(user_id)
+    }
+}
+
 impl Users for AppUserIdIsUserId {
     fn find<'a>(&'a self, app_user_ids: &'a [AppUserId]) -> UsersFuture<'a, Option<UserId>> {
         let found = app_user_ids

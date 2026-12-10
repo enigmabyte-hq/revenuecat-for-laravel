@@ -408,3 +408,22 @@ fn schema_fields(schema: &Value, path: &str, fields: &mut BTreeSet<String>) {
         schema_fields(&schema["items"], &format!("{path}[]"), fields);
     }
 }
+
+#[test]
+fn the_fields_of_a_purchase_are_read_from_the_sample() {
+    let event = WebhookEvent::from_body(&fixture("webhooks/initial-purchase.json")).unwrap();
+
+    assert_eq!(event.transaction_id(), Some("123456789012345"));
+    assert_eq!(event.original_transaction_id(), Some("123456789012345"));
+    assert_eq!(event.currency(), Some("USD"));
+    assert_eq!(event.country_code(), Some("US"));
+    assert_eq!(event.price(), Some(4.99));
+    assert_eq!(event.price_in_purchased_currency(), Some(4.99));
+    assert_eq!(event.is_family_share(), Some(false));
+    assert_eq!(event.presented_offering_id(), None);
+
+    let transfer = WebhookEvent::from_body(&fixture("webhooks/transfer.json")).unwrap();
+    assert_eq!(transfer.transaction_id(), None);
+    assert_eq!(transfer.price(), None);
+    assert_eq!(transfer.is_family_share(), None);
+}

@@ -70,6 +70,19 @@ text_id! {
     AppUserId
 }
 
+impl UserId {
+    /// The id of the user with this key, written as text: an integer, a UUID, a ULID.
+    ///
+    /// ```
+    /// use revenuecat_for_laravel::UserId;
+    ///
+    /// assert_eq!(UserId::from_key(42_i64), UserId::new("42"));
+    /// ```
+    pub fn from_key(key: impl fmt::Display) -> Self {
+        Self(key.to_string())
+    }
+}
+
 impl AppUserId {
     /// Whether RevenueCat made this id up for a customer who hadn't logged in.
     #[must_use]
