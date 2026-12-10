@@ -86,7 +86,7 @@ revenuecat_for_laravel::entitlements! {
 pub fn user(id: &str) -> UserId {
     UserId::new(id)
 }
-const TYPES: [&str; 9] = [
+const TYPES: [&str; 12] = [
     "INITIAL_PURCHASE",
     "RENEWAL",
     "CANCELLATION",
@@ -95,7 +95,23 @@ const TYPES: [&str; 9] = [
     "BILLING_ISSUE",
     "SUBSCRIPTION_PAUSED",
     "TEST",
+    "NON_RENEWING_PURCHASE",
+    "REFUND_REVERSED",
     "TRANSFER",
+    "TEMPORARY_ENTITLEMENT_GRANT",
+];
+/// The first this many of `TYPES` change only the row of their own purchase, so the order they
+/// arrive in can't matter. A transfer and an expiration after a temporary grant end other rows as
+/// they stand on arrival.
+const ROW_TYPES: usize = 10;
+/// Subscription events, which need an expiry.
+const SUBSCRIPTION_TYPES: [&str; 6] = [
+    "INITIAL_PURCHASE",
+    "RENEWAL",
+    "UNCANCELLATION",
+    "BILLING_ISSUE",
+    "SUBSCRIPTION_PAUSED",
+    "PRODUCT_CHANGE",
 ];
 
 /// One generated event or refresh. Each carries its own time, distinct from every other one in a
@@ -110,6 +126,10 @@ pub struct Fact {
     /// Days from now the purchase expires: negative in the past, `None` never.
     expires_in_days: Option<i64>,
     at_offset: i64,
+    /// For a cancellation, whether customer support made it.
+    by_support: bool,
+    /// For a transfer, the index into `USERS` of the user it moved purchases away from.
+    from: Option<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -124,30 +144,34 @@ pub enum Step {
     },
 }
 
-fn fact() -> impl Strategy<Value = Fact> {
+fn fact(types: usize) -> impl Strategy<Value = Fact> {
     (
         prop_oneof![6 => (0..USERS.len()).prop_map(Some), 1 => Just(None)],
         0..PRODUCTS.len(),
         prop::collection::btree_set(0..Access::ALL.len(), 0..=2),
-        0..TYPES.len(),
-        prop_oneof![Just(None), (-30_i64..=-2).prop_map(Some), (2_i64..=60).prop_map(Some)],
+        0..types,
+        prop_oneof![1 => Just(None), 2 => (-30_i64..=-2).prop_map(Some), 4 => (2_i64..=60).prop_map(Some)],
         0_i64..1_000,
+        prop::bool::weighted(0.3),
+        prop_oneof![1 => Just(None), 3 => (0..USERS.len()).prop_map(Some)],
     )
         .prop_map(
-            |(user, product, entitlements, event_type, expires_in_days, at_offset)| Fact {
+            |(user, product, entitlements, event_type, expires_in_days, at_offset, by_support, from)| Fact {
                 user,
                 product,
                 entitlements: entitlements.into_iter().collect(),
                 event_type,
                 expires_in_days,
                 at_offset,
+                by_support,
+                from,
             },
         )
 }
 
 /// Facts, and steps that deliver them (some more than once, in any order) and refresh users.
 pub fn steps() -> impl Strategy<Value = (Vec<Fact>, Vec<Step>)> {
-    prop::collection::vec(fact(), 1..12).prop_flat_map(|facts| {
+    prop::collection::vec(fact(TYPES.len()), 1..12).prop_flat_map(|facts| {
         let count = facts.len();
         let step = prop_oneof![
             6 => (0..count).prop_map(Step::Deliver),
@@ -159,9 +183,10 @@ pub fn steps() -> impl Strategy<Value = (Vec<Fact>, Vec<Step>)> {
     })
 }
 
-/// When a fact (or refresh) happened: distinct for each index, in a random order.
+/// When a fact (or refresh) happened: distinct for each index, in a random order, and always
+/// before it is delivered.
 fn moment(base: i64, offset: i64, index: usize) -> i64 {
-    base + offset * 1_000 + i64::try_from(index).unwrap()
+    base - 1_100_000 + offset * 1_000 + i64::try_from(index).unwrap()
 }
 
 fn event_json(base: i64, index: usize, fact: &Fact) -> Value {
@@ -177,6 +202,8 @@ fn event_json(base: i64, index: usize, fact: &Fact) -> Value {
         "app_user_id": app_user_id,
         "aliases": [app_user_id],
         "transferred_to": [app_user_id],
+        "transferred_from": fact.from.map(|from| USERS[from]).into_iter().collect::<Vec<_>>(),
+        "cancel_reason": if fact.by_support { "CUSTOMER_SUPPORT" } else { "UNSUBSCRIBE" },
         "product_id": product,
         "entitlement_ids": fact.entitlements.iter().map(|&e| Access::ALL[e].identifier()).collect::<Vec<_>>(),
         "store": store,
@@ -242,6 +269,7 @@ fn key(stored: &Stored) -> Key {
 enum Outcome {
     Duplicate,
     Ignored,
+    Incomplete,
     Processed,
     Refreshed,
 }
@@ -279,19 +307,47 @@ impl Model {
         if self.processed.contains(&id) {
             return Outcome::Duplicate;
         }
-        let Some(user) = fact.user else {
+        let event_type = TYPES[fact.event_type];
+        let at = moment(base, fact.at_offset, index);
+        let expires_at = fact.expires_in_days.map(|days| base + days * DAY);
+        if SUBSCRIPTION_TYPES.contains(&event_type) && expires_at.is_none() {
+            return Outcome::Incomplete;
+        }
+
+        // A transfer is also about the user it moved purchases away from.
+        let from = fact
+            .from
+            .filter(|&from| event_type == "TRANSFER" && Some(from) != fact.user);
+        if fact.user.is_none() && from.is_none() {
             return Outcome::Ignored;
-        };
+        }
         self.processed.insert(id.clone());
 
-        let event_type = TYPES[fact.event_type];
+        if let Some(from) = from {
+            self.end(&id, event_type, at, |row| row.user_id == USERS[from]);
+        }
+        let Some(user) = fact.user else {
+            return Outcome::Processed;
+        };
         if matches!(event_type, "TEST" | "TRANSFER") {
             return Outcome::Processed;
         }
 
+        // Access ends at once on an expiration, and on a cancellation that customer support made
+        // or of a purchase that never expires. A temporary grant lasts a day at most.
+        let active = match event_type {
+            "EXPIRATION" => false,
+            "CANCELLATION" => expires_at.is_some() && !fact.by_support,
+            _ => true,
+        };
+        let expires_at = match event_type {
+            "TEMPORARY_ENTITLEMENT_GRANT" => Some(expires_at.map_or(at + DAY, |expires_at| expires_at.min(at + DAY))),
+            _ => expires_at,
+        };
+
         let (store, product) = PRODUCTS[fact.product];
         for &entitlement in &fact.entitlements {
-            self.store(Stored {
+            let row = Stored {
                 user_id: USERS[user].to_owned(),
                 entitlement: Access::ALL[entitlement].identifier().to_owned(),
                 store: Some(store.to_owned()),
@@ -300,16 +356,38 @@ impl Model {
                 period_type: Some("NORMAL".to_owned()),
                 app_user_id: Some(USERS[user].to_owned()),
                 purchased_at: Some(base - 40 * DAY),
-                expires_at: fact.expires_in_days.map(|days| base + days * DAY),
-                // A cancellation of a purchase that never expires is its refund.
-                active: event_type != "EXPIRATION" && !(event_type == "CANCELLATION" && fact.expires_in_days.is_none()),
+                expires_at,
+                active,
                 last_event_type: event_type.to_owned(),
                 last_event_id: Some(id.clone()),
-                last_event_at: moment(base, fact.at_offset, index),
-            });
+                last_event_at: at,
+            };
+            let own = key(&row);
+            self.store(row);
+            if event_type == "EXPIRATION" {
+                // The store never confirmed a temporary grant of the same entitlement.
+                self.end(&id, event_type, at, |row| {
+                    row.user_id == USERS[user]
+                        && row.entitlement == Access::ALL[entitlement].identifier()
+                        && row.last_event_type == "TEMPORARY_ENTITLEMENT_GRANT"
+                        && key(row) != own
+                });
+            }
         }
 
         Outcome::Processed
+    }
+
+    /// Turn off the active rows `which` picks that hold nothing newer than `at`.
+    fn end(&mut self, id: &str, event_type: &str, at: i64, which: impl Fn(&Stored) -> bool) {
+        for row in self.rows.values_mut() {
+            if row.active && row.last_event_at <= at && which(row) {
+                row.active = false;
+                row.last_event_type = event_type.to_owned();
+                row.last_event_id = Some(id.to_owned());
+                row.last_event_at = at;
+            }
+        }
     }
 
     fn refresh(&mut self, base: i64, user: usize, listed: &[(usize, usize, Option<i64>)], at: i64) -> Outcome {
@@ -520,6 +598,7 @@ pub async fn play(service: &RevenueCat, facts: &[Fact], steps: &[Step]) -> Resul
                 let actual = match handled {
                     Handled::Duplicate { .. } => Outcome::Duplicate,
                     Handled::Ignored { .. } => Outcome::Ignored,
+                    Handled::Incomplete { .. } => Outcome::Incomplete,
                     Handled::Processed { .. } => Outcome::Processed,
                     other => return Err(format!("step {number}: unexpected {other:?}")),
                 };
@@ -586,8 +665,8 @@ pub async fn play(service: &RevenueCat, facts: &[Fact], steps: &[Step]) -> Resul
             .map_err(|error| format!("step {number} ({step:?}): {error}"))?;
     }
 
-    // Replaying every delivered event changes nothing: applied ones are duplicates, and ones for
-    // customers who never logged in are still ignored.
+    // Replaying every delivered event changes nothing: applied ones are duplicates, and the rest
+    // are left as they were.
     let before = snapshot(service).await;
     for index in 0..facts.len() {
         if !delivered.contains(&format!("event-{index}")) {
@@ -596,10 +675,10 @@ pub async fn play(service: &RevenueCat, facts: &[Fact], steps: &[Step]) -> Resul
         let handled = deliver(service, base, facts, index)
             .await
             .map_err(|error| error.to_string())?;
-        let expected_ignored = facts[index].user.is_none();
+        let applied = model.processed.contains(&format!("event-{index}"));
         match handled {
-            Handled::Duplicate { .. } if !expected_ignored => {}
-            Handled::Ignored { .. } if expected_ignored => {}
+            Handled::Duplicate { .. } if applied => {}
+            Handled::Ignored { .. } | Handled::Incomplete { .. } if !applied => {}
             other => return Err(format!("replaying event-{index} gave {other:?}")),
         }
     }
@@ -612,7 +691,7 @@ pub async fn play(service: &RevenueCat, facts: &[Fact], steps: &[Step]) -> Resul
 
 /// Facts, an order to deliver all of them in, and some repeats, for the order oracle.
 pub fn shuffled_deliveries() -> impl Strategy<Value = (Vec<Fact>, Vec<usize>)> {
-    prop::collection::vec(fact(), 1..12).prop_flat_map(|facts| {
+    prop::collection::vec(fact(ROW_TYPES), 1..12).prop_flat_map(|facts| {
         let count = facts.len();
         let order = Just((0..count).collect::<Vec<_>>()).prop_shuffle();
         let repeats = prop::collection::vec(0..count, 0..6);

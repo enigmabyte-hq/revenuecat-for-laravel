@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 use crate::config::RevenueCatConfig;
-use crate::event::{InvalidPayload, WebhookEvent};
+use crate::event::{Access, EventType, InvalidPayload, WebhookEvent};
 use crate::ids::{AppUserId, EntitlementId, UserId};
 use crate::subscriber::Subscriber;
 use crate::users::Users;
@@ -23,6 +23,10 @@ const ENTITLEMENTS: &str = "revenuecat_entitlements";
 
 /// The `last_event_type` recorded by a refresh from RevenueCat's REST API.
 pub const SUBSCRIBER_REFRESH: &str = "SUBSCRIBER_REFRESH";
+
+/// How far after its arrival an event or a refresh may be dated. One dated later counts from
+/// this long after it arrived.
+pub const MAX_EARLY_MS: i64 = 300_000;
 
 /// One entitlement one purchase grants one of your users.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -117,6 +121,12 @@ pub enum Handled {
         /// The event's environment.
         environment: Option<String>,
     },
+    /// A subscription event that doesn't say when its access ends. The event is recorded, left
+    /// unapplied, and answered with 200.
+    Incomplete {
+        /// RevenueCat's event id.
+        event_id: String,
+    },
     /// The event was applied. Answered with 200.
     Processed {
         /// RevenueCat's event id.
@@ -140,6 +150,7 @@ impl Handled {
             | Self::Unsupported { .. }
             | Self::Ignored { .. }
             | Self::OtherEnvironment { .. }
+            | Self::Incomplete { .. }
             | Self::Processed { .. } => 200,
         }
     }
@@ -154,6 +165,7 @@ impl Handled {
             Self::Unsupported { .. } => "unsupported",
             Self::Ignored { .. } => "ignored",
             Self::OtherEnvironment { .. } => "other_environment",
+            Self::Incomplete { .. } => "incomplete",
             Self::Processed { .. } => "processed",
         }
     }
@@ -206,6 +218,8 @@ pub struct Replayed {
     pub other_environment: u64,
     /// Events still in a format this release doesn't understand.
     pub unsupported: u64,
+    /// Subscription events that don't say when their access ends.
+    pub incomplete: u64,
     /// Events another process applied while the replay ran.
     pub duplicate: u64,
     /// Stored bodies that couldn't be read as events.
@@ -219,6 +233,7 @@ impl Replayed {
             Handled::Ignored { .. } => self.ignored += 1,
             Handled::OtherEnvironment { .. } => self.other_environment += 1,
             Handled::Unsupported { .. } => self.unsupported += 1,
+            Handled::Incomplete { .. } => self.incomplete += 1,
             Handled::Duplicate { .. } => self.duplicate += 1,
             Handled::Unauthorized | Handled::Invalid(_) => self.unreadable += 1,
         }
@@ -298,8 +313,7 @@ struct Change<'a> {
     environment: Option<&'a str>,
     period_type: Option<&'a str>,
     purchased_at: Option<i64>,
-    expires_at: Option<i64>,
-    active: bool,
+    access: Access,
     event_type: &'a str,
     event_id: Option<&'a str>,
     at: i64,
@@ -331,8 +345,8 @@ impl Change<'_> {
                     environment: self.environment,
                     period_type: self.period_type,
                     purchased_at: self.purchased_at,
-                    expires_at: self.expires_at,
-                    active: self.active,
+                    expires_at: self.access.expires_at(),
+                    active: self.access.is_active(),
                     last_event_type: self.event_type,
                     last_event_id: self.event_id,
                     last_event_at: self.at,
@@ -349,7 +363,7 @@ impl Change<'_> {
         // Of two pieces of information from the same millisecond, the one that ends access wins,
         // whichever arrives first.
         let newer = held.is_some_and(|held| {
-            held.last_event_at < self.at || (held.last_event_at == self.at && (held.active || !self.active))
+            held.last_event_at < self.at || (held.last_event_at == self.at && (held.active || !self.access.is_active()))
         });
         if newer {
             row.update(values! {
@@ -357,8 +371,8 @@ impl Change<'_> {
                 environment: self.environment,
                 period_type: self.period_type,
                 purchased_at: self.purchased_at,
-                expires_at: self.expires_at,
-                active: self.active,
+                expires_at: self.access.expires_at(),
+                active: self.access.is_active(),
                 last_event_type: self.event_type,
                 last_event_id: self.event_id,
                 last_event_at: self.at,
@@ -459,9 +473,14 @@ impl RevenueCat {
                 });
             }
 
-            if let Some(left) = self.left_unapplied(event) {
-                return Ok(left);
-            }
+            // An event without a time of its own counts from its first delivery, and none counts
+            // from long after it.
+            let arrived = recorded.as_ref().map_or(received_at, |recorded| recorded.received_at);
+            let at = dated(event.event_timestamp_ms, arrived);
+            let access = match self.access(event, at) {
+                Ok(access) => access,
+                Err(left) => return Ok(left),
+            };
 
             let to = self.users.find(&event.app_user_ids()).await?;
             let previous_owners = self.previous_owners(to.as_ref(), event).await?;
@@ -473,30 +492,28 @@ impl RevenueCat {
                 });
             };
 
-            // A replayed event without a time of its own counts from its first delivery, not now.
-            let at = event
-                .event_timestamp_ms
-                .unwrap_or_else(|| recorded.as_ref().map_or(received_at, |recorded| recorded.received_at));
             let mut keys = Vec::new();
-            for entitlement in event.entitlements(default_entitlement) {
+            let named = access.map_or_else(Vec::new, |access| {
+                named_entitlements(event, access, default_entitlement)
+            });
+            for (entitlement, access) in named.iter().zip(std::iter::repeat(access).flatten()) {
                 let change = Change {
                     user_id: user_id.as_str(),
-                    entitlement: &entitlement,
+                    entitlement,
                     app_user_id: event.app_user_id.as_deref(),
                     product_id: event.product_id.as_deref(),
                     store: event.store.as_deref(),
                     environment: event.environment.as_deref(),
                     period_type: event.period_type.as_deref(),
                     purchased_at: event.purchased_at_ms,
-                    expires_at: event.expires_at_ms_given(Some(at)),
-                    active: !event.ends_access(),
-                    event_type: &event.event_type,
+                    access,
+                    event_type: event.event_type.as_str(),
                     event_id: Some(&event.id),
                     at,
                 };
                 let key = change.store(driver).await?;
-                if event.event_type == "EXPIRATION" {
-                    keys.extend(end_temporary_grant(user_id.as_str(), &entitlement, &key, event, at).await?);
+                if event.event_type == EventType::Expiration {
+                    keys.extend(end_temporary_grant(user_id.as_str(), entitlement, &key, event, at).await?);
                 }
                 keys.push(key);
             }
@@ -523,30 +540,41 @@ impl RevenueCat {
         .await
     }
 
-    /// Why an event is recorded but not applied, whoever it is for: a format this release
-    /// doesn't understand, or an environment `REVENUECAT_ENVIRONMENTS` doesn't list.
-    fn left_unapplied(&self, event: &WebhookEvent) -> Option<Handled> {
+    /// The access an event gives its purchase (`None` when it isn't about entitlements), or why
+    /// it is recorded but not applied, whoever it is for: a format this release doesn't
+    /// understand, an environment `REVENUECAT_ENVIRONMENTS` doesn't list, or a subscription
+    /// without an expiry.
+    fn access(&self, event: &WebhookEvent, at: i64) -> Result<Option<Access>, Handled> {
         if !event.is_supported() {
-            return Some(Handled::Unsupported {
+            return Err(Handled::Unsupported {
                 event_id: event.id.clone(),
                 api_version: event.api_version.clone(),
             });
         }
+        let other_environment = || Handled::OtherEnvironment {
+            event_id: event.id.clone(),
+            environment: event.environment.clone(),
+        };
         if !self.config.accepts_environment(event.environment.as_deref()) {
-            return Some(Handled::OtherEnvironment {
-                event_id: event.id.clone(),
-                environment: event.environment.clone(),
-            });
+            return Err(other_environment());
+        }
+        let access = event.access(at).map_err(|_| Handled::Incomplete {
+            event_id: event.id.clone(),
+        })?;
+        // RevenueCat's temporary grants name no environment.
+        let grants = access.is_some_and(Access::is_active) && event.event_type != EventType::TemporaryEntitlementGrant;
+        if grants && event.environment.is_none() && !self.config.accepts_unnamed_environment() {
+            return Err(other_environment());
         }
 
-        None
+        Ok(access)
     }
 
     /// The users a `TRANSFER` moved purchases away from, other than the one it moved them to.
     /// No other event has any.
     async fn previous_owners(&self, to: Option<&UserId>, event: &WebhookEvent) -> laravel::Result<Vec<UserId>> {
         let mut owners: Vec<UserId> = Vec::new();
-        if event.event_type != "TRANSFER" {
+        if event.event_type != EventType::Transfer {
             return Ok(owners);
         }
         for id in &event.transferred_from {
@@ -641,7 +669,8 @@ impl RevenueCat {
         subscriber: &Subscriber,
     ) -> laravel::Result<Vec<Entitlement>> {
         let user_id = user.as_str();
-        let at = subscriber.request_date_ms.unwrap_or_else(now_ms);
+        let asked = now_ms();
+        let at = dated(subscriber.request_date_ms, asked);
         let canonical = subscriber.app_user_id.as_deref().unwrap_or(app_user_id.as_str());
         let mut known = subscriber.app_user_ids();
         known.push(app_user_id.clone());
@@ -656,10 +685,14 @@ impl RevenueCat {
                 .await?;
 
             let mut expected = Vec::new();
-            for entitlement in subscriber
-                .entitlements
-                .iter()
-                .filter(|entitlement| self.config.accepts_environment(entitlement.environment.as_deref()))
+            for entitlement in
+                subscriber
+                    .entitlements
+                    .iter()
+                    .filter(|entitlement| match entitlement.environment.as_deref() {
+                        Some(environment) => self.config.accepts_environment(Some(environment)),
+                        None => self.config.accepts_unnamed_environment(),
+                    })
             {
                 let change = Change {
                     user_id,
@@ -670,8 +703,7 @@ impl RevenueCat {
                     environment: entitlement.environment.as_deref(),
                     period_type: entitlement.period_type.as_deref(),
                     purchased_at: entitlement.purchased_at_ms,
-                    expires_at: entitlement.expires_at_ms,
-                    active: true,
+                    access: entitlement.expires_at_ms.map_or(Access::Forever, Access::Until),
                     event_type: SUBSCRIBER_REFRESH,
                     event_id: None,
                     at,
@@ -842,7 +874,7 @@ async fn end_temporary_grant(
         |row| {
             row.entitlement == entitlement
                 && row.entitlement_key != stored
-                && row.last_event_type == "TEMPORARY_ENTITLEMENT_GRANT"
+                && row.last_event_type == EventType::TemporaryEntitlementGrant.as_str()
         },
         event,
         at,
@@ -900,6 +932,26 @@ fn entitlement_key(user_id: &str, store: Option<&str>, product_id: Option<&str>,
     }
 
     crate::hex(&hasher.finalize())
+}
+
+/// The entitlements an event with this access changes: the ones it names, or the default for
+/// one that names none, unless its access never ends.
+fn named_entitlements(event: &WebhookEvent, access: Access, default: Option<&str>) -> Vec<String> {
+    if event.entitlement_ids.is_empty() {
+        return default
+            .filter(|_| access != Access::Forever)
+            .map(str::to_owned)
+            .into_iter()
+            .collect();
+    }
+
+    event.entitlements(default)
+}
+
+/// When something happened: the time it carries, or else when it arrived, and no more than
+/// [`MAX_EARLY_MS`] after it arrived.
+fn dated(carried: Option<i64>, arrived: i64) -> i64 {
+    carried.unwrap_or(arrived).min(arrived.saturating_add(MAX_EARLY_MS))
 }
 
 fn now_ms() -> i64 {
@@ -1014,6 +1066,15 @@ mod tests {
     }
 
     #[test]
+    fn nothing_is_dated_long_after_it_arrived() {
+        assert_eq!(dated(Some(1_000), 5_000), 1_000);
+        assert_eq!(dated(None, 5_000), 5_000);
+        assert_eq!(dated(Some(5_000 + MAX_EARLY_MS), 5_000), 5_000 + MAX_EARLY_MS);
+        assert_eq!(dated(Some(5_001 + MAX_EARLY_MS), 5_000), 5_000 + MAX_EARLY_MS);
+        assert_eq!(dated(Some(i64::MAX), i64::MAX), i64::MAX);
+    }
+
+    #[test]
     fn replays_are_counted_by_outcome() {
         let event_id = String::from("e");
         let outcomes = [
@@ -1033,9 +1094,10 @@ mod tests {
                 event_id: event_id.clone(),
             },
             Handled::OtherEnvironment {
-                event_id,
+                event_id: event_id.clone(),
                 environment: None,
             },
+            Handled::Incomplete { event_id },
             Handled::Unauthorized,
             Handled::Invalid(InvalidPayload::NotJson),
         ];
@@ -1054,7 +1116,8 @@ mod tests {
                 unsupported: 3,
                 duplicate: 4,
                 other_environment: 5,
-                unreadable: 13
+                incomplete: 6,
+                unreadable: 15
             }
         );
     }

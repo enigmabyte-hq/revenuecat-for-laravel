@@ -20,7 +20,8 @@ laravel::db::migrations!(fn migrations = "database/migrations");
 /// and the `revenuecat:refresh`, `revenuecat:replay` and `revenuecat:prune` commands.
 ///
 /// Booting fails when `REVENUECAT_WEBHOOK_AUTHORIZATION` is set but shorter than
-/// [`RevenueCatConfig::MIN_WEBHOOK_AUTHORIZATION`].
+/// [`RevenueCatConfig::MIN_WEBHOOK_AUTHORIZATION`], or when `REVENUECAT_ENVIRONMENTS` names
+/// anything but `PRODUCTION` and `SANDBOX`.
 ///
 /// To map app user ids to your users your own way, bind your [`Users`] in `with_services`,
 /// which runs after the package's providers:
@@ -64,20 +65,21 @@ impl ServiceProvider for RevenueCatServiceProvider {
     }
 
     fn boot(&self, app: &Container) -> impl Future<Output = laravel::Result<()>> + Send {
-        let weak = app.config().section::<RevenueCatConfig>().weak_webhook_authorization();
+        let config = app.config().section::<RevenueCatConfig>();
+        let problem = if config.weak_webhook_authorization() {
+            Some(format!(
+                "REVENUECAT_WEBHOOK_AUTHORIZATION must be at least {} characters. Generate one with `openssl rand -hex 32`.",
+                RevenueCatConfig::MIN_WEBHOOK_AUTHORIZATION
+            ))
+        } else {
+            config.environments().err()
+        };
 
         async move {
-            if weak {
-                return Err(laravel::abort_with(
-                    500,
-                    format!(
-                        "revenuecat-for-laravel: REVENUECAT_WEBHOOK_AUTHORIZATION must be at least {} characters. Generate one with `openssl rand -hex 32`.",
-                        RevenueCatConfig::MIN_WEBHOOK_AUTHORIZATION
-                    ),
-                ));
+            match problem {
+                Some(problem) => Err(laravel::abort_with(500, format!("revenuecat-for-laravel: {problem}"))),
+                None => Ok(()),
             }
-
-            Ok(())
         }
     }
 }
@@ -124,8 +126,13 @@ pub async fn replay(console: &mut Console, revenuecat: Inject<RevenueCat>) -> la
     let replayed = revenuecat.replay().await?;
 
     console.info(format!(
-        "Applied {} events. Still unapplied: {} for unknown customers, {} from other environments, {} in an unsupported format, {} unreadable.",
-        replayed.processed, replayed.ignored, replayed.other_environment, replayed.unsupported, replayed.unreadable
+        "Applied {} events. Still unapplied: {} for unknown customers, {} from other environments, {} in an unsupported format, {} without an expiry, {} unreadable.",
+        replayed.processed,
+        replayed.ignored,
+        replayed.other_environment,
+        replayed.unsupported,
+        replayed.incomplete,
+        replayed.unreadable
     ));
 
     Ok(())
