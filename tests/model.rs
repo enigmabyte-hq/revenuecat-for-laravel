@@ -328,7 +328,7 @@ async fn a_listener_hears_of_every_applied_event_once() {
                 assert_eq!(
                     entitlements,
                     common::told_of_again(&facts, index, &user_id, &disturbed.0),
-                    "case {case}: {id} for {user_id}\nfacts: {facts:#?}\nfails: {fails:?}"
+                    "case {case}: {id}\nfacts: {facts:#?}\nfails: {fails:?}"
                 );
             }
 
