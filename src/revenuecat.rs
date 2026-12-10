@@ -63,6 +63,46 @@ pub struct Entitlement {
 }
 
 impl Entitlement {
+    /// An entitlement of one of your users that grants access and never expires, with nothing
+    /// else known about it. Set the public fields you need. This is for testing your own code,
+    /// such as a [`WebhookProcessed`] listener; the service reads its entitlements from the
+    /// database.
+    ///
+    /// ```
+    /// use revenuecat_for_laravel::{Entitlement, UserId};
+    ///
+    /// revenuecat_for_laravel::entitlements! {
+    ///     enum Access {
+    ///         Pro = "pro",
+    ///     }
+    /// }
+    ///
+    /// let mut pro = Entitlement::new(UserId::new("42"), Access::Pro);
+    /// pro.product_id = Some("pro_monthly".to_owned());
+    ///
+    /// assert!(pro.is(Access::Pro));
+    /// assert!(pro.active);
+    /// assert_eq!(pro.expires_at, None);
+    /// ```
+    #[must_use]
+    pub fn new<E: EntitlementId>(user_id: UserId, entitlement: E) -> Self {
+        Self {
+            user_id,
+            entitlement: entitlement.identifier().to_owned(),
+            product_id: None,
+            store: None,
+            environment: None,
+            period_type: None,
+            app_user_id: None,
+            purchased_at: None,
+            expires_at: None,
+            active: true,
+            last_event_type: SUBSCRIBER_REFRESH.to_owned(),
+            last_event_id: None,
+            last_event_at: Timestamp::UNIX_EPOCH,
+        }
+    }
+
     /// Whether it is this one of your entitlements.
     #[must_use]
     pub fn is<E: EntitlementId>(&self, entitlement: E) -> bool {
@@ -194,6 +234,38 @@ pub struct WebhookProcessed {
     /// Whether `revenuecat:replay` applied the event, perhaps long after it happened, rather than a
     /// delivery from RevenueCat. Skip receipts and welcome messages for these.
     pub replayed: bool,
+}
+
+impl WebhookProcessed {
+    /// The event the service dispatches after applying `event` for `user_id`, not replayed. This
+    /// is for testing your own listeners without a webhook delivery:
+    ///
+    /// ```
+    /// use revenuecat_for_laravel::{Entitlement, UserId, WebhookEvent, WebhookProcessed};
+    ///
+    /// revenuecat_for_laravel::entitlements! {
+    ///     enum Access {
+    ///         Pro = "pro",
+    ///     }
+    /// }
+    ///
+    /// let user = UserId::new("42");
+    /// let event = WebhookEvent::from_body(br#"{"event": {"type": "INITIAL_PURCHASE"}}"#).unwrap();
+    /// let processed = WebhookProcessed::new(event, user.clone(), vec![Entitlement::new(user, Access::Pro)]);
+    ///
+    /// assert_eq!(processed.event.event_type, "INITIAL_PURCHASE");
+    /// assert_eq!(processed.user_id, "42");
+    /// assert!(!processed.replayed);
+    /// ```
+    #[must_use]
+    pub fn new(event: WebhookEvent, user_id: UserId, entitlements: Vec<Entitlement>) -> Self {
+        Self {
+            event,
+            user_id,
+            entitlements,
+            replayed: false,
+        }
+    }
 }
 
 /// A webhook event that may be applied: one whose delivery passed the `Authorization` check in
