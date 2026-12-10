@@ -12,8 +12,8 @@ use proptest::prelude::prop;
 use proptest::strategy::{Strategy, ValueTree};
 use proptest::test_runner::{Config, TestRunner};
 use revenuecat_for_laravel::{
-    AppUserId, Environment, MAX_EARLY_MS, RevenueCat, Store, Subscriber, SubscriberEntitlement, TEMPORARY_GRANT_MS,
-    WebhookProcessed,
+    AppUserId, AppUserIdIsUserId, Environment, Handled, MAX_EARLY_MS, RevenueCat, Store, Subscriber,
+    SubscriberEntitlement, TEMPORARY_GRANT_MS, UserId, Users, UsersFuture, WebhookProcessed,
 };
 use serde_json::json;
 
@@ -25,8 +25,10 @@ fn cases() -> u32 {
         .unwrap_or(100)
 }
 
-/// Random deliveries (repeated, out of order, for unknown customers, of every kind), refreshes
-/// and forgotten users leave the service and the reference model in agreement at every step.
+/// Random deliveries (repeated, out of order, for unknown customers, under ids that customers
+/// share, of every kind), refreshes (listing purchases from production, from the sandbox and from
+/// nowhere it says) and forgotten users leave the service and the reference model in agreement at
+/// every step.
 #[laravel::test]
 async fn the_service_agrees_with_the_model() {
     agree_with_the_model(common::create()).await;
@@ -42,9 +44,19 @@ async fn the_service_agrees_with_the_model_without_grace_periods() {
     agree_with_the_model(app).await;
 }
 
+/// The same where only production purchases count.
+#[laravel::test]
+async fn the_service_agrees_with_the_model_where_only_production_counts() {
+    let app = common::configure()
+        .with_envs([("REVENUECAT_ENVIRONMENTS", "PRODUCTION")])
+        .create();
+
+    agree_with_the_model(app).await;
+}
+
 async fn agree_with_the_model(app: laravel::testing::prelude::Application) {
     let mut runner = TestRunner::new(Config::default());
-    let inputs = common::steps();
+    let inputs = common::steps_from_anywhere();
 
     app.scope(async || {
         let service = app.resolve::<RevenueCat>().await;
@@ -220,6 +232,8 @@ async fn an_event_is_stored_whole_or_refused() {
 
 static LISTENER_FAILS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static HEARD: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+/// What the listener was told on hearing of an event again: event id, user and entitlements.
+static TOLD_AGAIN: std::sync::Mutex<Vec<(String, String, Vec<common::Stored>)>> = std::sync::Mutex::new(Vec::new());
 
 /// What the listener has heard since it was last asked: event id and user, sorted.
 fn heard() -> Vec<(String, String)> {
@@ -230,8 +244,8 @@ fn heard() -> Vec<(String, String)> {
 
 /// Whichever deliveries a listener fails on, the entitlements end up the same, and one replay
 /// with the listener working, five minutes after the events were applied and no sooner, tells it
-/// of every applied event exactly once, for the same user. A second replay has nothing left to
-/// tell.
+/// of every applied event exactly once, for the same user, with the entitlements the event is
+/// about as they are stored by then. A second replay has nothing left to tell.
 #[laravel::test]
 async fn a_listener_hears_of_every_applied_event_once() {
     let app = common::configure()
@@ -245,6 +259,16 @@ async fn a_listener_hears_of_every_applied_event_once() {
                         .lock()
                         .unwrap()
                         .push((event.event.id.clone(), event.user_id.to_string()));
+                    if event.replayed {
+                        let mut entitlements: Vec<common::Stored> =
+                            event.entitlements.iter().map(common::Stored::from).collect();
+                        entitlements.sort();
+                        TOLD_AGAIN.lock().unwrap().push((
+                            event.event.id.clone(),
+                            event.user_id.to_string(),
+                            entitlements,
+                        ));
+                    }
                     Ok(())
                 },
             );
@@ -259,7 +283,7 @@ async fn a_listener_hears_of_every_applied_event_once() {
             db::table("revenuecat_events").delete().await.unwrap();
             db::table("revenuecat_entitlements").delete().await.unwrap();
         };
-        let mut failed = 0;
+        let (mut failed, mut told) = (0, 0);
 
         for case in 0..cases() {
             let ((facts, _), fails) = inputs.new_tree(&mut runner).unwrap().current();
@@ -280,6 +304,7 @@ async fn a_listener_hears_of_every_applied_event_once() {
                 failed += usize::from(delivery.is_err());
             }
             LISTENER_FAILS.store(false, Ordering::SeqCst);
+            TOLD_AGAIN.lock().unwrap().clear();
             // A replay leaves an event alone until five minutes after it was applied.
             for minutes in [0, 4] {
                 common::applied_minutes_ago(minutes).await;
@@ -295,6 +320,17 @@ async fn a_listener_hears_of_every_applied_event_once() {
                 "case {case}\nfacts: {facts:#?}\nfails: {fails:?}"
             );
             assert_eq!(replayed.unnotified, 0, "case {case}");
+            let told_again = std::mem::take(&mut *TOLD_AGAIN.lock().unwrap());
+            assert_eq!(told_again.len() as u64, replayed.notified, "case {case}");
+            told += told_again.iter().filter(|(_, _, rows)| !rows.is_empty()).count();
+            for (id, user_id, entitlements) in told_again {
+                let index: usize = id.trim_start_matches("event-").parse().unwrap();
+                assert_eq!(
+                    entitlements,
+                    common::told_of_again(&facts, index, &user_id, &disturbed.0),
+                    "case {case}: {id} for {user_id}\nfacts: {facts:#?}\nfails: {fails:?}"
+                );
+            }
 
             let again = service.replay().await.unwrap();
             assert_eq!((again.notified, again.unnotified), (0, 0), "case {case}");
@@ -303,7 +339,174 @@ async fn a_listener_hears_of_every_applied_event_once() {
 
         if cases() >= 20 {
             assert!(failed > 0, "no listener failed in any case");
+            assert!(
+                told > 0,
+                "no listener heard again of an event about a stored entitlement"
+            );
         }
+        clear().await;
+    })
+    .await;
+}
+
+/// 0 while nobody has signed up, 1 once everyone has, 2 while looking anyone up fails.
+static SIGNED_UP: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// The events the listener of the test below fails on.
+static FAILS_ON: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+static HEARD_REPLAYED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Finds the users [`AppUserIdIsUserId`] does, once they have signed up.
+struct SignUpLater;
+
+impl Users for SignUpLater {
+    fn find<'a>(&'a self, app_user_ids: &'a [AppUserId]) -> UsersFuture<'a, Option<UserId>> {
+        match SIGNED_UP.load(Ordering::SeqCst) {
+            0 => Box::pin(std::future::ready(Ok(None))),
+            1 => AppUserIdIsUserId.find(app_user_ids),
+            _ => Box::pin(std::future::ready(Err(laravel::abort_with(
+                503,
+                "the users can't be reached",
+            )))),
+        }
+    }
+
+    fn app_user_id<'a>(&'a self, user_id: &'a UserId) -> UsersFuture<'a, AppUserId> {
+        AppUserIdIsUserId.app_user_id(user_id)
+    }
+}
+
+/// An application whose users sign up later, with a listener that fails on the events in
+/// `FAILS_ON` and otherwise notes the replayed events it hears of.
+fn with_sign_ups_to_come() -> laravel::testing::prelude::Application {
+    common::configure_with(SignUpLater)
+        .with_events(|events, _config| {
+            events.listen(
+                async |event: laravel::event::Event<WebhookProcessed>| -> laravel::Result<()> {
+                    if FAILS_ON.lock().unwrap().contains(&event.event.id) {
+                        return Err(laravel::abort_with(500, "the listener failed"));
+                    }
+                    if event.replayed {
+                        HEARD_REPLAYED.lock().unwrap().push(event.event.id.clone());
+                    }
+                    Ok(())
+                },
+            );
+        })
+        .create()
+}
+
+/// Deliver every fact's event once, in order. Returns the ids of the events applied, and how
+/// many were ignored and how many incomplete.
+async fn deliver_in_order(service: &RevenueCat, base: i64, facts: &[common::Fact]) -> (Vec<String>, u64, u64) {
+    let (mut processed, mut ignored, mut incomplete) = (Vec::new(), 0, 0);
+    for index in 0..facts.len() {
+        match common::deliver(service, base, facts, index).await.unwrap() {
+            Handled::Processed { .. } => processed.push(format!("event-{index}")),
+            Handled::Ignored { .. } => ignored += 1,
+            Handled::Incomplete { .. } => incomplete += 1,
+            other => panic!("event-{index}: {other:?}\nfacts: {facts:#?}"),
+        }
+    }
+
+    (processed, ignored, incomplete)
+}
+
+/// Events that arrive before their customers sign up are applied by one replay afterwards, with
+/// the result that delivering them in the same order to signed-up users gives, whichever of them
+/// a listener fails on: those are counted, and a replay five minutes later tells the listener of
+/// exactly those. A replay while the users can't be looked up fails and applies nothing.
+#[laravel::test(app = with_sign_ups_to_come)]
+async fn a_replay_applies_what_arrived_early_whichever_listeners_fail(app: laravel::testing::prelude::Application) {
+    let mut runner = TestRunner::new(Config::default());
+    let inputs = (
+        common::steps(),
+        prop::collection::vec(prop::bool::ANY, 12),
+        prop::bool::ANY,
+    );
+
+    app.scope(async || {
+        let service = app.resolve::<RevenueCat>().await;
+        let clear = async || {
+            db::table("revenuecat_events").delete().await.unwrap();
+            db::table("revenuecat_entitlements").delete().await.unwrap();
+        };
+        let heard_replayed = || {
+            let mut heard = std::mem::take(&mut *HEARD_REPLAYED.lock().unwrap());
+            heard.sort();
+            heard
+        };
+        let (mut failures, mut outages) = (0, 0);
+
+        for case in 0..cases() {
+            let ((facts, _), fails, outage) = inputs.new_tree(&mut runner).unwrap().current();
+            let base = common::now_ms();
+            let context = || format!("case {case}\nfacts: {facts:#?}\nfails: {fails:?}");
+
+            clear().await;
+            FAILS_ON.lock().unwrap().clear();
+            SIGNED_UP.store(1, Ordering::SeqCst);
+            let (processed, ignored, incomplete) = deliver_in_order(&service, base, &facts).await;
+            let in_time = common::snapshot(&service).await;
+
+            clear().await;
+            SIGNED_UP.store(0, Ordering::SeqCst);
+            let (applied_early, ..) = deliver_in_order(&service, base, &facts).await;
+            assert_eq!(applied_early, Vec::<String>::new(), "{}", context());
+
+            if outage {
+                SIGNED_UP.store(2, Ordering::SeqCst);
+                let error = service.replay().await.unwrap_err();
+                assert!(error.to_string().contains("the users can't be reached"), "{error}");
+                assert_eq!(db::table("revenuecat_entitlements").count().await.unwrap(), 0);
+                outages += 1;
+            }
+
+            SIGNED_UP.store(1, Ordering::SeqCst);
+            let mut failing: Vec<String> = processed
+                .iter()
+                .filter(|id| fails[id.trim_start_matches("event-").parse::<usize>().unwrap()])
+                .cloned()
+                .collect();
+            failing.sort();
+            failures += failing.len();
+            *FAILS_ON.lock().unwrap() = failing.clone();
+            heard_replayed();
+            let replayed = service
+                .replay()
+                .await
+                .unwrap_or_else(|error| panic!("{error}\n{}", context()));
+            assert_eq!(
+                (
+                    replayed.processed,
+                    replayed.ignored,
+                    replayed.incomplete,
+                    replayed.unnotified,
+                    replayed.notified
+                ),
+                (processed.len() as u64, ignored, incomplete, failing.len() as u64, 0),
+                "{}",
+                context()
+            );
+            assert_eq!(common::snapshot(&service).await, in_time, "{}", context());
+
+            FAILS_ON.lock().unwrap().clear();
+            heard_replayed();
+            common::applied_minutes_ago(6).await;
+            let again = service.replay().await.unwrap();
+            assert_eq!(
+                (again.processed, again.notified, again.unnotified),
+                (0, failing.len() as u64, 0),
+                "{}",
+                context()
+            );
+            assert_eq!(heard_replayed(), failing, "{}", context());
+            assert_eq!(common::snapshot(&service).await, in_time, "{}", context());
+        }
+
+        if cases() >= 20 {
+            assert!(failures > 0 && outages > 0, "{failures} failures, {outages} outages");
+        }
+        SIGNED_UP.store(1, Ordering::SeqCst);
         clear().await;
     })
     .await;

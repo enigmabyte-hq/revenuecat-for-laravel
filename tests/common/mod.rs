@@ -146,16 +146,25 @@ pub struct Fact {
     by_support: bool,
     /// For a transfer, the index into `USERS` of the user it moved purchases away from.
     from: Option<usize>,
+    /// Index into the anonymous ids the event is delivered under, with the user's own id among
+    /// its aliases, or `None` for one delivered under the user's id.
+    anonymous: Option<usize>,
 }
+
+/// How many anonymous ids events share, so that several events and users meet under one.
+const ANONYMOUS_IDS: usize = 2;
+/// Where a refresh says a purchase was bought.
+const PLACES: [Option<&str>; 3] = [Some("PRODUCTION"), None, Some("SANDBOX")];
 
 #[derive(Clone, Debug)]
 pub enum Step {
     /// Deliver the event made from the fact with this index.
     Deliver(usize),
-    /// Ask for one user's entitlements from RevenueCat, which lists these facts' purchases.
+    /// Ask for one user's entitlements from RevenueCat, which lists these facts' purchases, each
+    /// with an index into `PLACES`.
     Refresh {
         user: usize,
-        listed: Vec<usize>,
+        listed: Vec<(usize, usize)>,
         at_offset: i64,
     },
     /// Delete everything stored for one user, as when their account is deleted.
@@ -163,6 +172,11 @@ pub enum Step {
 }
 
 fn fact(types: usize) -> impl Strategy<Value = Fact> {
+    fact_under(types, Just(None))
+}
+
+/// A fact whose event is delivered under the id `anonymous` picks.
+fn fact_under(types: usize, anonymous: impl Strategy<Value = Option<usize>>) -> impl Strategy<Value = Fact> {
     (
         prop_oneof![6 => (0..USERS.len()).prop_map(Some), 1 => Just(None)],
         0..PRODUCTS.len(),
@@ -173,9 +187,21 @@ fn fact(types: usize) -> impl Strategy<Value = Fact> {
         prop::bool::weighted(0.3),
         prop_oneof![1 => Just(None), 3 => (0..USERS.len()).prop_map(Some)],
         prop_oneof![3 => Just(None), 1 => (-40_i64..=-1).prop_map(Some), 2 => (1_i64..=70).prop_map(Some)],
+        anonymous,
     )
         .prop_map(
-            |(user, product, entitlements, event_type, expires_in_days, at_offset, by_support, from, grace_in_days)| {
+            |(
+                user,
+                product,
+                entitlements,
+                event_type,
+                expires_in_days,
+                at_offset,
+                by_support,
+                from,
+                grace_in_days,
+                anonymous,
+            )| {
                 Fact {
                     user,
                     product,
@@ -186,18 +212,37 @@ fn fact(types: usize) -> impl Strategy<Value = Fact> {
                     at_offset,
                     by_support,
                     from,
+                    anonymous,
                 }
             },
         )
 }
 
-/// Facts, and steps that deliver them (some more than once, in any order) and refresh users.
+/// Facts, and steps that deliver them (some more than once, in any order), refresh users and
+/// forget them. Every event is delivered under its user's id, and every purchase a refresh lists
+/// was bought in production.
 pub fn steps() -> impl Strategy<Value = (Vec<Fact>, Vec<Step>)> {
-    prop::collection::vec(fact(TYPES.len()), 1..12).prop_flat_map(|facts| {
+    steps_of(fact(TYPES.len()), Just(0))
+}
+
+/// The same, where some events are delivered under an anonymous id that other events and users
+/// share, and a refresh lists purchases from the sandbox and ones it doesn't place.
+pub fn steps_from_anywhere() -> impl Strategy<Value = (Vec<Fact>, Vec<Step>)> {
+    let anonymous = prop_oneof![3 => Just(None), 2 => (0..ANONYMOUS_IDS).prop_map(Some)];
+    let place = prop_oneof![3 => Just(0_usize), 2 => Just(1_usize), 1 => Just(2_usize)];
+
+    steps_of(fact_under(TYPES.len(), anonymous), place)
+}
+
+fn steps_of(
+    fact: impl Strategy<Value = Fact>,
+    place: impl Strategy<Value = usize> + Clone,
+) -> impl Strategy<Value = (Vec<Fact>, Vec<Step>)> {
+    prop::collection::vec(fact, 1..12).prop_flat_map(move |facts| {
         let count = facts.len();
         let step = prop_oneof![
             6 => (0..count).prop_map(Step::Deliver),
-            1 => (0..USERS.len(), prop::collection::vec(0..count, 0..4), 0_i64..1_000)
+            1 => (0..USERS.len(), prop::collection::vec((0..count, place.clone()), 0..4), 0_i64..1_000)
                 .prop_map(|(user, listed, at_offset)| Step::Refresh { user, listed, at_offset }),
             1 => (0..USERS.len()).prop_map(Step::Forget),
         ];
@@ -212,19 +257,28 @@ fn moment(base: i64, offset: i64, index: usize) -> i64 {
     base - 1_100_000 + offset * 1_000 + i64::try_from(index).unwrap()
 }
 
+/// The app user id a fact's event is delivered under: the user's own, an anonymous one that
+/// other events share, or for a customer who never logged in an anonymous one of their own.
+fn app_user_id(index: usize, fact: &Fact) -> String {
+    match (fact.anonymous, fact.user) {
+        (Some(anonymous), _) => format!("$RCAnonymousID:shared-{anonymous}"),
+        (None, Some(user)) => USERS[user].to_owned(),
+        (None, None) => format!("$RCAnonymousID:{index}"),
+    }
+}
+
 fn event_json(base: i64, index: usize, fact: &Fact) -> Value {
     let (store, product) = PRODUCTS[fact.product];
-    let app_user_id = match fact.user {
-        Some(user) => USERS[user].to_owned(),
-        None => format!("$RCAnonymousID:{index}"),
-    };
+    let app_user_id = app_user_id(index, fact);
+    let mut known_as = vec![app_user_id.clone()];
+    known_as.extend(fact.user.map(|user| USERS[user].to_owned()));
 
     json!({
         "id": format!("event-{index}"),
         "type": TYPES[fact.event_type],
         "app_user_id": app_user_id,
-        "aliases": [app_user_id],
-        "transferred_to": [app_user_id],
+        "aliases": known_as,
+        "transferred_to": known_as,
         "transferred_from": fact.from.map(|from| USERS[from]).into_iter().collect::<Vec<_>>(),
         "cancel_reason": if fact.by_support { "CUSTOMER_SUPPORT" } else { "UNSUBSCRIBE" },
         "product_id": product,
@@ -309,18 +363,22 @@ struct Model {
     processed: BTreeSet<String>,
     /// Whether a billing grace period keeps access past the expiry.
     grace_periods: bool,
+    /// Whether sandbox purchases count, and with them purchases that don't say where they were
+    /// bought.
+    sandbox_counts: bool,
 }
 
-/// One purchase a refresh lists: product, entitlement, and the days from now its expiry and its
-/// grace period end.
-type Listed = (usize, usize, Option<i64>, Option<i64>);
+/// One purchase a refresh lists: product, entitlement, the days from now its expiry and its
+/// grace period end, and an index into `PLACES`.
+type Listed = (usize, usize, Option<i64>, Option<i64>, usize);
 
 impl Model {
-    fn new(grace_periods: bool) -> Self {
+    fn new(grace_periods: bool, sandbox_counts: bool) -> Self {
         Self {
             rows: BTreeMap::new(),
             processed: BTreeSet::new(),
             grace_periods,
+            sandbox_counts,
         }
     }
 
@@ -377,8 +435,11 @@ impl Model {
         }
         self.processed.insert(id.clone());
 
+        // A transfer takes what its previous owner held under the id it names.
         if let Some(from) = from {
-            self.end(&id, event_type, at, |row| row.user_id == USERS[from]);
+            self.end(&id, event_type, at, |row| {
+                row.user_id == USERS[from] && row.app_user_id.as_deref() == Some(USERS[from])
+            });
         }
         let Some(user) = fact.user else {
             return Outcome::Processed;
@@ -408,7 +469,7 @@ impl Model {
                 product_id: Some(product.to_owned()),
                 environment: Some("PRODUCTION".to_owned()),
                 period_type: Some("NORMAL".to_owned()),
-                app_user_id: Some(USERS[user].to_owned()),
+                app_user_id: Some(app_user_id(index, fact)),
                 purchased_at: Some(base - 40 * DAY),
                 expires_at,
                 active,
@@ -447,15 +508,26 @@ impl Model {
     fn refresh(&mut self, base: i64, user: usize, listed: &[Listed], at: i64) -> Outcome {
         let user_id = USERS[user];
         let mut expected = BTreeSet::new();
+        // Entitlements listed without a place where such a purchase doesn't count: nothing is
+        // known of them, so they are neither stored nor taken for gone.
+        let mut unplaced = BTreeSet::new();
 
-        for &(product, entitlement, expires_in_days, grace_in_days) in listed {
+        for &(product, entitlement, expires_in_days, grace_in_days, place) in listed {
             let (store, product) = PRODUCTS[product];
+            match PLACES[place] {
+                None if !self.sandbox_counts => {
+                    unplaced.insert(Access::ALL[entitlement].identifier());
+                    continue;
+                }
+                Some("SANDBOX") if !self.sandbox_counts => continue,
+                _ => {}
+            }
             let row = Stored {
                 user_id: user_id.to_owned(),
                 entitlement: Access::ALL[entitlement].identifier().to_owned(),
                 store: Some(store.to_owned()),
                 product_id: Some(product.to_owned()),
-                environment: Some("PRODUCTION".to_owned()),
+                environment: PLACES[place].map(str::to_owned),
                 period_type: Some("NORMAL".to_owned()),
                 app_user_id: Some(user_id.to_owned()),
                 purchased_at: Some(base - 40 * DAY),
@@ -471,9 +543,13 @@ impl Model {
 
         for (key, row) in &mut self.rows {
             let still_running = row.expires_at.is_none_or(|expires_at| expires_at > at);
+            // RevenueCat was asked about the user's own id, and says nothing of purchases
+            // last heard of under another.
             if row.user_id == user_id
                 && row.active
                 && !expected.contains(key)
+                && !unplaced.contains(row.entitlement.as_str())
+                && row.app_user_id.as_deref() == Some(user_id)
                 && row.last_event_at <= at
                 && still_running
             {
@@ -487,10 +563,17 @@ impl Model {
         Outcome::Refreshed
     }
 
-    /// Delete a user's rows, the events applied for them, and the unapplied events that name
-    /// them. An event applied for someone else stays, whoever it names.
+    /// Delete a user's rows, the events applied for them, and the unapplied events delivered
+    /// for them or, with no user found, under an id one of their rows carries. An event applied
+    /// for someone else stays, whoever it names.
     fn forget(&mut self, facts: &[Fact], delivered: &mut BTreeSet<String>, user: usize) -> Outcome {
         let before = self.rows.len();
+        let known_as: BTreeSet<String> = self
+            .rows
+            .values()
+            .filter(|row| row.user_id == USERS[user])
+            .filter_map(|row| row.app_user_id.clone())
+            .collect();
         self.rows.retain(|_, row| row.user_id != USERS[user]);
         let rows = before - self.rows.len();
 
@@ -502,8 +585,10 @@ impl Model {
             }
             let theirs = if self.processed.contains(&id) {
                 fact.user.or(fact.from) == Some(user)
-            } else {
+            } else if fact.user.is_some() {
                 fact.user == Some(user)
+            } else {
+                known_as.contains(&app_user_id(index, fact))
             };
             if theirs {
                 delivered.remove(&id);
@@ -529,14 +614,20 @@ impl Model {
 
 /// The purchases a refresh lists: one per listed fact's product and entitlements, as RevenueCat
 /// would report them.
-fn listed(facts: &[Fact], indexes: &[usize]) -> Vec<Listed> {
+fn listed(facts: &[Fact], indexes: &[(usize, usize)]) -> Vec<Listed> {
     let mut listed: Vec<Listed> = Vec::new();
-    for &index in indexes {
+    for &(index, place) in indexes {
         let fact = &facts[index];
         for &entitlement in &fact.entitlements {
             // RevenueCat lists each entitlement once; the newest listed purchase is the one it shows.
-            listed.retain(|&(_, listed_entitlement, _, _)| listed_entitlement != entitlement);
-            listed.push((fact.product, entitlement, fact.expires_in_days, fact.grace_in_days));
+            listed.retain(|&(_, listed_entitlement, _, _, _)| listed_entitlement != entitlement);
+            listed.push((
+                fact.product,
+                entitlement,
+                fact.expires_in_days,
+                fact.grace_in_days,
+                place,
+            ));
         }
     }
     listed
@@ -547,11 +638,11 @@ fn subscriber(base: i64, user: usize, listed: &[Listed], at: i64) -> Subscriber 
     subscriber.app_user_id = Some(USERS[user].to_owned());
     subscriber.entitlements = listed
         .iter()
-        .map(|&(product, entitlement, expires_in_days, grace_in_days)| {
+        .map(|&(product, entitlement, expires_in_days, grace_in_days, place)| {
             let mut listed = SubscriberEntitlement::new(Access::ALL[entitlement].identifier());
             listed.product_id = Some(PRODUCTS[product].1.to_owned());
             listed.store = Some(Store::from_name(PRODUCTS[product].0));
-            listed.environment = Some(Environment::Production);
+            listed.environment = PLACES[place].map(Environment::from_name);
             listed.period_type = Some(PeriodType::Normal);
             listed.purchased_at_ms = Some(base - 40 * DAY);
             listed.expires_at_ms = expires_in_days.map(|days| base + days * DAY);
@@ -750,6 +841,34 @@ impl Sized {
     }
 }
 
+/// The rows a listener is told of when it hears again of the event made from the fact with this
+/// index, applied earlier for this user, given every row stored now: the ones the event was the
+/// last to change, and the ones of its purchase that it names, or all of them when it names none.
+pub fn told_of_again(facts: &[Fact], index: usize, user_id: &str, rows: &[Stored]) -> Vec<Stored> {
+    let fact = &facts[index];
+    let id = format!("event-{index}");
+    let (store, product) = PRODUCTS[fact.product];
+    let about_entitlements = !matches!(TYPES[fact.event_type], "TEST" | "TRANSFER");
+
+    let mut told: Vec<Stored> = rows
+        .iter()
+        .filter(|row| row.user_id == user_id)
+        .filter(|row| {
+            let of_its_purchase = row.store.as_deref() == Some(store) && row.product_id.as_deref() == Some(product);
+            let named = fact.entitlements.is_empty()
+                || fact
+                    .entitlements
+                    .iter()
+                    .any(|&entitlement| Access::ALL[entitlement].identifier() == row.entitlement);
+
+            row.last_event_id.as_deref() == Some(id.as_str()) || (about_entitlements && of_its_purchase && named)
+        })
+        .cloned()
+        .collect();
+    told.sort();
+    told
+}
+
 /// Deliver the event made from one fact.
 pub async fn deliver(service: &RevenueCat, base: i64, facts: &[Fact], index: usize) -> laravel::Result<Handled> {
     let Value::Object(event) = event_json(base, index, &facts[index]) else {
@@ -912,7 +1031,12 @@ async fn agree(service: &RevenueCat, model: &Model, base: i64) -> Result<(), Str
 pub async fn play(service: &RevenueCat, facts: &[Fact], steps: &[Step]) -> Result<u64, String> {
     let base = now_ms();
     let mut forgot = 0;
-    let mut model = Model::new(service.config().grace_periods);
+    let sandbox_counts = service
+        .config()
+        .environments
+        .as_deref()
+        .is_none_or(|environments| environments.to_ascii_uppercase().contains("SANDBOX"));
+    let mut model = Model::new(service.config().grace_periods, sandbox_counts);
     let mut delivered = BTreeSet::new();
 
     for (number, step) in steps.iter().enumerate() {
