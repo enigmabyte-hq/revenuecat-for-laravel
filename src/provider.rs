@@ -123,7 +123,7 @@ pub async fn refresh(
     let entitlements = revenuecat.refresh(&UserId::new(user.as_str())).await?;
     let active = entitlements
         .iter()
-        .filter(|entitlement| entitlement.is_active())
+        .filter(|entitlement| revenuecat.grants_access(entitlement))
         .count();
 
     console.info(format!(

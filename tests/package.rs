@@ -279,7 +279,7 @@ async fn the_service_reports_what_it_did(app: Application) {
         panic!("not processed: {handled:?}");
     };
     assert_eq!(user_id, "42");
-    assert!(entitlements[0].is_active());
+    assert!(entitlements[0].is_current());
 }
 
 /// Maps app user ids of the form `app-<id>` to user `<id>`, and only for users 1 to 9.
@@ -525,7 +525,7 @@ async fn replaying_applies_events_whose_customer_has_since_signed_up(app: Applic
 }
 
 #[laravel::test(app = create)]
-async fn is_active_compares_the_expiry_with_the_current_time(app: Application) {
+async fn is_current_compares_the_expiry_with_the_current_time(app: Application) {
     let now = now_ms();
     deliver(
         &app,
@@ -539,11 +539,11 @@ async fn is_active_compares_the_expiry_with_the_current_time(app: Application) {
     .await;
     let revenuecat = app.resolve::<RevenueCat>().await;
 
-    assert!(revenuecat.entitlements(&user("42")).await.unwrap()[0].is_active());
-    assert!(!revenuecat.entitlements(&user("43")).await.unwrap()[0].is_active());
+    assert!(revenuecat.entitlements(&user("42")).await.unwrap()[0].is_current());
+    assert!(!revenuecat.entitlements(&user("43")).await.unwrap()[0].is_current());
 
     deliver(&app, &purchase("e3", "EXPIRATION", "42", now - DAY, Some(now + DAY))).await;
-    assert!(!revenuecat.entitlements(&user("42")).await.unwrap()[0].is_active());
+    assert!(!revenuecat.entitlements(&user("42")).await.unwrap()[0].is_current());
 }
 
 #[laravel::test(app = create)]
@@ -691,6 +691,11 @@ async fn a_sandbox_row_stored_earlier_grants_nothing(app: Application) {
         .unwrap();
 
     assert!(!has_pro(&app, "4").await);
+
+    let revenuecat = app.resolve::<RevenueCat>().await;
+    let stored = revenuecat.entitlements(&user("4")).await.unwrap();
+    assert!(stored[0].is_current());
+    assert!(!revenuecat.grants_access(&stored[0]));
 }
 
 #[laravel::test(app = production_only)]
@@ -737,7 +742,7 @@ async fn a_transfer_ends_access_for_the_user_it_moved_purchases_from(app: Applic
         .iter()
         .find(|e| e.product_id.as_deref() == Some("pro_lifetime"))
         .unwrap();
-    assert!(!pro_lifetime.is_active());
+    assert!(!pro_lifetime.is_current());
     assert_eq!(pro_lifetime.last_event_type, Some(EventType::Transfer));
     // Bought under another app user id, which the transfer doesn't name.
     assert!(has_pro(&app, "42").await);
@@ -1518,4 +1523,23 @@ async fn a_store_and_a_period_this_release_does_not_know_keep_their_names(app: A
     );
     assert_eq!(stored[0].last_event_type, Some(EventType::InitialPurchase));
     assert!(has_pro(&app, "42").await);
+}
+
+#[laravel::test(app = with_prefixed_users)]
+async fn the_refresh_command_counts_only_what_grants_access(app: Application) {
+    let _http = client::fake().with(
+        "*",
+        subscriber_response(
+            now_ms(),
+            &json!({
+                "pro": { "product_identifier": "pro_monthly", "expires_date": "2020-01-01T00:00:00Z" },
+                "ads_free": { "product_identifier": "ads_free_yearly", "expires_date": null },
+            }),
+        ),
+    );
+
+    app.command("revenuecat:refresh 7")
+        .await
+        .assert_successful()
+        .assert_error_output_contains("Refreshed 2 entitlements for user 7, 1 active.");
 }

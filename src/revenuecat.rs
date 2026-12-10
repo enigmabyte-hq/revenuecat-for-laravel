@@ -53,7 +53,7 @@ pub struct Entitlement {
     /// When it stops granting access, or `None` if it never does.
     pub expires_at: Option<Timestamp>,
     /// `false` once an event ended it early (an `EXPIRATION`, say) or a refresh found it gone.
-    /// Use [`is_active`](Self::is_active), which also checks the expiry date.
+    /// Use [`is_current`](Self::is_current), which also checks the expiry date.
     pub active: bool,
     /// The type of the newest event applied, `None` after a refresh.
     pub last_event_type: Option<EventType>,
@@ -116,15 +116,18 @@ impl Entitlement {
         E::from_identifier(&self.entitlement)
     }
 
-    /// Whether it grants access now.
+    /// Whether it has neither ended nor expired now. Whether it grants access also depends on
+    /// `REVENUECAT_ENVIRONMENTS`: ask [`RevenueCat::grants_access`] or
+    /// [`RevenueCat::has_active`].
     #[must_use]
-    pub fn is_active(&self) -> bool {
-        self.is_active_at(laravel::now().timestamp())
+    pub fn is_current(&self) -> bool {
+        self.is_current_at(laravel::now().timestamp())
     }
 
-    /// Whether it grants access at `moment`, as far as what has been applied so far tells.
+    /// Whether it has neither ended nor expired at `moment`, as far as what has been applied so
+    /// far tells.
     #[must_use]
-    pub fn is_active_at(&self, moment: Timestamp) -> bool {
+    pub fn is_current_at(&self, moment: Timestamp) -> bool {
         self.active && self.expires_at.is_none_or(|expires_at| expires_at > moment)
     }
 }
@@ -621,7 +624,8 @@ impl RevenueCat {
 
             let mut keys = Vec::new();
             let named = access.map_or_else(Vec::new, |access| {
-                named_entitlements(event, access, default_entitlement)
+                event
+                    .entitlements_given(access, default_entitlement)
                     .into_iter()
                     .map(|entitlement| (entitlement, access))
                     .collect()
@@ -952,11 +956,20 @@ impl RevenueCat {
     pub async fn active_entitlements(&self, user: &UserId) -> laravel::Result<Vec<Entitlement>> {
         let now = laravel::now().timestamp();
         let mut entitlements = self.entitlements(user).await?;
-        entitlements.retain(|entitlement| {
-            entitlement.is_active_at(now) && self.config.accepts_environment(entitlement.environment.as_ref())
-        });
+        entitlements.retain(|entitlement| self.grants_access_at(entitlement, now));
 
         Ok(entitlements)
+    }
+
+    /// Whether an entitlement grants access now: it has neither ended nor expired, and comes
+    /// from a store environment `REVENUECAT_ENVIRONMENTS` lists.
+    #[must_use]
+    pub fn grants_access(&self, entitlement: &Entitlement) -> bool {
+        self.grants_access_at(entitlement, laravel::now().timestamp())
+    }
+
+    fn grants_access_at(&self, entitlement: &Entitlement, moment: Timestamp) -> bool {
+        entitlement.is_current_at(moment) && self.config.accepts_environment(entitlement.environment.as_ref())
     }
 
     /// Whether the user has this entitlement now, from any purchase. Declare your entitlements
@@ -1114,20 +1127,6 @@ fn entitlement_key(user_id: &str, store: Option<&str>, product_id: Option<&str>,
     crate::hex(&hasher.finalize())
 }
 
-/// The entitlements an event with this access changes: the ones it names, or the default for
-/// one that names none, unless its access never ends.
-fn named_entitlements(event: &WebhookEvent, access: Access, default: Option<&str>) -> Vec<String> {
-    if event.entitlement_ids.is_empty() {
-        return default
-            .filter(|_| access != Access::Forever)
-            .map(str::to_owned)
-            .into_iter()
-            .collect();
-    }
-
-    event.entitlements(default)
-}
-
 /// When something happened: the time it carries, or else when it arrived, and no more than
 /// [`MAX_EARLY_MS`] after it arrived.
 fn dated(carried: Option<i64>, arrived: i64) -> i64 {
@@ -1251,8 +1250,8 @@ mod tests {
         ) {
             let moment = Timestamp::from_millisecond(expires + offset).unwrap();
 
-            proptest::prop_assert_eq!(entitlement(active, Some(expires)).is_active_at(moment), active && offset < 0);
-            proptest::prop_assert_eq!(entitlement(active, None).is_active_at(moment), active);
+            proptest::prop_assert_eq!(entitlement(active, Some(expires)).is_current_at(moment), active && offset < 0);
+            proptest::prop_assert_eq!(entitlement(active, None).is_current_at(moment), active);
         }
     }
 
@@ -1261,8 +1260,8 @@ mod tests {
         let expires = 1_800_000_000_000;
         let at = |millis| Timestamp::from_millisecond(millis).unwrap();
 
-        assert!(entitlement(true, Some(expires)).is_active_at(at(expires - 1)));
-        assert!(!entitlement(true, Some(expires)).is_active_at(at(expires)));
+        assert!(entitlement(true, Some(expires)).is_current_at(at(expires - 1)));
+        assert!(!entitlement(true, Some(expires)).is_current_at(at(expires)));
     }
 
     #[test]
