@@ -1981,3 +1981,31 @@ async fn either_header_is_accepted_while_the_previous_one_is_set() {
     })
     .await;
 }
+
+#[laravel::test]
+async fn the_handler_can_be_served_from_a_route_of_your_own() {
+    let app = configure()
+        .with_envs([("REVENUECAT_WEBHOOK_ROUTE", "false")])
+        .with_routing(|routing, _| {
+            routing.api(|route| {
+                route.post("/billing/hooks/revenuecat", revenuecat_for_laravel::handlers::webhook);
+            });
+        })
+        .create();
+
+    app.scope(async || {
+        app.post("/api/billing/hooks/revenuecat")
+            .header("authorization", AUTHORIZATION)
+            .body(body(&purchase("e1", "INITIAL_PURCHASE", "42", now_ms(), Some(FAR))))
+            .await
+            .assert_ok()
+            .assert_json_path("status", "processed");
+        app.post("/api/billing/hooks/revenuecat")
+            .body("{}")
+            .await
+            .assert_status(401);
+        app.post("/api/revenuecat/webhook").await.assert_not_found();
+        assert!(has_pro(&app, "42").await);
+    })
+    .await;
+}
