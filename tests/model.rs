@@ -144,3 +144,54 @@ async fn nothing_from_another_environment_grants_access_in_production() {
     })
     .await;
 }
+
+/// An event is refused when any value is longer than its column, and otherwise stored value for
+/// value, on every database alike. Nothing of a refused event is kept.
+#[laravel::test]
+async fn an_event_is_stored_whole_or_refused() {
+    let app = common::create();
+    let mut runner = TestRunner::new(Config::default());
+    let inputs = common::sized();
+
+    app.scope(async || {
+        let service = app.resolve::<RevenueCat>().await;
+        let (mut stored, mut refused) = (0, 0);
+
+        for case in 0..cases() {
+            let event = inputs.new_tree(&mut runner).unwrap().current();
+            db::table("revenuecat_events").delete().await.unwrap();
+            db::table("revenuecat_entitlements").delete().await.unwrap();
+
+            let handled = service
+                .handle_webhook(Some(common::AUTHORIZATION), event.body(common::now_ms()).as_bytes())
+                .await
+                .unwrap_or_else(|error| panic!("case {case}: {error}\n{event:#?}"));
+            let events = db::table("revenuecat_events").count().await.unwrap();
+            let rows = db::table("revenuecat_entitlements").count().await.unwrap();
+
+            if event.fits() {
+                assert_eq!(handled.as_str(), "processed", "case {case}: {event:#?}");
+                let user = common::user(&event.user);
+                let entitlements = service.entitlements(&user).await.unwrap();
+                assert!(
+                    event.is_stored_as(&entitlements),
+                    "case {case}: {event:#?}\n{entitlements:#?}"
+                );
+                assert_eq!((events, rows), (1, 1), "case {case}");
+                stored += 1;
+            } else {
+                assert_eq!(handled.as_str(), "invalid", "case {case}: {event:#?}");
+                assert_eq!(handled.status(), 400);
+                assert_eq!((events, rows), (0, 0), "case {case}");
+                refused += 1;
+            }
+        }
+
+        if cases() >= 20 {
+            assert!(stored > 0 && refused > 0, "{stored} stored, {refused} refused");
+        }
+        db::table("revenuecat_events").delete().await.unwrap();
+        db::table("revenuecat_entitlements").delete().await.unwrap();
+    })
+    .await;
+}

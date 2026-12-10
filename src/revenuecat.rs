@@ -15,6 +15,7 @@ use subtle::ConstantTimeEq;
 use crate::config::RevenueCatConfig;
 use crate::event::{Access, EventType, InvalidPayload, WebhookEvent};
 use crate::ids::{AppUserId, EntitlementId, UserId};
+use crate::lengths;
 use crate::subscriber::Subscriber;
 use crate::users::Users;
 
@@ -544,6 +545,7 @@ impl RevenueCat {
                     event_id: event.id.clone(),
                 });
             };
+            storable([("user id", Some(user_id.as_str()), lengths::ID)])?;
 
             let mut keys = Vec::new();
             let named = access.map_or_else(Vec::new, |access| {
@@ -745,6 +747,19 @@ impl RevenueCat {
         let canonical = subscriber.app_user_id.as_deref().unwrap_or(app_user_id.as_str());
         let mut known = subscriber.app_user_ids();
         known.push(app_user_id.clone());
+        storable([
+            ("user id", Some(user_id), lengths::ID),
+            ("app user id", Some(canonical), lengths::ID),
+        ])?;
+        for entitlement in &subscriber.entitlements {
+            storable([
+                ("entitlement", Some(entitlement.entitlement.as_str()), lengths::ID),
+                ("product", entitlement.product_id.as_deref(), lengths::ID),
+                ("store", entitlement.store.as_deref(), lengths::LABEL),
+                ("environment", entitlement.environment.as_deref(), lengths::LABEL),
+                ("period type", entitlement.period_type.as_deref(), lengths::LABEL),
+            ])?;
+        }
 
         db::transaction_with_attempts(self.config.transaction_attempts, async |tx| {
             let driver = tx.driver();
@@ -1025,6 +1040,18 @@ fn named_entitlements(event: &WebhookEvent, access: Access, default: Option<&str
 /// [`MAX_EARLY_MS`] after it arrived.
 fn dated(carried: Option<i64>, arrived: i64) -> i64 {
     carried.unwrap_or(arrived).min(arrived.saturating_add(MAX_EARLY_MS))
+}
+
+/// Fails when one of these values has more characters than its column holds, before anything
+/// is written.
+fn storable<'a>(values: impl IntoIterator<Item = (&'static str, Option<&'a str>, usize)>) -> laravel::Result<()> {
+    match lengths::first_too_long(values) {
+        Some((name, most)) => Err(laravel::abort_with(
+            500,
+            format!("revenuecat-for-laravel: the {name} is longer than {most} characters."),
+        )),
+        None => Ok(()),
+    }
 }
 
 fn days_ago(days: u32) -> i64 {

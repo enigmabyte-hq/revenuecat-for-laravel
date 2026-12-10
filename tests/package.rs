@@ -1300,3 +1300,146 @@ async fn an_expiration_ends_only_a_temporary_grant_of_the_same_entitlement(app: 
         ["TEMPORARY_ENTITLEMENT_GRANT", "NON_RENEWING_PURCHASE", "EXPIRATION"]
     );
 }
+
+#[laravel::test(app = create)]
+async fn an_event_whose_values_do_not_fit_is_refused_and_nothing_is_stored(app: Application) {
+    let now = now_ms();
+    let long = "x".repeat(256);
+    let mut cases = Vec::new();
+    for field in ["id", "app_user_id", "product_id"] {
+        let mut event = purchase("e1", "INITIAL_PURCHASE", "42", now, Some(FAR));
+        event[field] = json!(long);
+        cases.push(event);
+    }
+    let mut entitlement = purchase("e1", "INITIAL_PURCHASE", "42", now, Some(FAR));
+    entitlement["entitlement_ids"] = json!(["pro", long]);
+    cases.push(entitlement);
+    for (field, most) in [("type", 64), ("store", 32), ("environment", 32), ("period_type", 32)] {
+        let mut event = purchase("e1", "INITIAL_PURCHASE", "42", now, Some(FAR));
+        event[field] = json!("X".repeat(most + 1));
+        cases.push(event);
+    }
+
+    for event in &cases {
+        deliver(&app, event)
+            .await
+            .assert_status(400)
+            .assert_json_path("status", "invalid");
+    }
+
+    assert_eq!(count("revenuecat_events").await, 0);
+    assert_eq!(count("revenuecat_entitlements").await, 0);
+}
+
+#[laravel::test(app = create)]
+async fn an_event_whose_values_just_fit_is_stored(app: Application) {
+    let now = now_ms();
+    let user_id = "u".repeat(255);
+    let mut event = purchase(&"e".repeat(255), "INITIAL_PURCHASE", &user_id, now, Some(FAR));
+    event["product_id"] = json!("p".repeat(255));
+    event["entitlement_ids"] = json!(["é".repeat(255)]);
+    event["store"] = json!("S".repeat(32));
+    event["period_type"] = json!("P".repeat(32));
+
+    deliver(&app, &event).await.assert_json_path("status", "processed");
+
+    let stored = app
+        .resolve::<RevenueCat>()
+        .await
+        .entitlements(&user(&user_id))
+        .await
+        .unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].entitlement, "é".repeat(255));
+    assert_eq!(stored[0].product_id.as_deref(), Some("p".repeat(255).as_str()));
+    assert_eq!(stored[0].last_event_id.as_deref(), Some("e".repeat(255).as_str()));
+}
+
+#[laravel::test(app = with_prefixed_users)]
+async fn a_refresh_whose_values_do_not_fit_fails_and_changes_nothing(app: Application) {
+    let now = now_ms();
+    deliver(&app, &purchase("e1", "INITIAL_PURCHASE", "app-7", now - DAY, Some(FAR))).await;
+    let revenuecat = app.resolve::<RevenueCat>().await;
+    let before = revenuecat.entitlements(&user("7")).await.unwrap();
+
+    for (entitlement, product) in [
+        ("e".repeat(256), "pro_monthly".to_owned()),
+        ("pro".to_owned(), "p".repeat(256)),
+    ] {
+        let mut entitlements = serde_json::Map::new();
+        entitlements.insert(
+            entitlement,
+            json!({ "product_identifier": product, "expires_date": "2999-01-01T00:00:00Z" }),
+        );
+        let _http = client::fake().with(
+            "api.revenuecat.com/*",
+            subscriber_response(now, &Value::Object(entitlements)),
+        );
+
+        let error = revenuecat.refresh(&user("7")).await.unwrap_err().to_string();
+
+        assert!(error.contains("longer than 255 characters"), "{error}");
+        assert_eq!(revenuecat.entitlements(&user("7")).await.unwrap(), before);
+    }
+}
+
+/// Takes every customer for a user whose id is the app user id four times over.
+struct Quadrupled;
+
+impl Users for Quadrupled {
+    fn find<'a>(&'a self, app_user_ids: &'a [AppUserId]) -> UsersFuture<'a, Option<UserId>> {
+        Box::pin(async move { Ok(app_user_ids.first().map(|id| UserId::new(id.as_str().repeat(4)))) })
+    }
+
+    fn app_user_id<'a>(&'a self, user_id: &'a UserId) -> UsersFuture<'a, AppUserId> {
+        Box::pin(async move { Ok(AppUserId::new(user_id.as_str())) })
+    }
+}
+
+fn with_quadrupled_users() -> Application {
+    configure_with(Quadrupled).create()
+}
+
+#[laravel::test(app = with_quadrupled_users)]
+async fn a_user_id_that_does_not_fit_fails_the_delivery_and_stores_nothing(app: Application) {
+    let now = now_ms();
+    deliver(
+        &app,
+        &purchase("e1", "INITIAL_PURCHASE", &"u".repeat(64), now, Some(FAR)),
+    )
+    .await
+    .assert_status(500);
+    assert_eq!(count("revenuecat_events").await, 0);
+    assert_eq!(count("revenuecat_entitlements").await, 0);
+
+    let fits = "u".repeat(63);
+    deliver(&app, &purchase("e2", "INITIAL_PURCHASE", &fits, now, Some(FAR)))
+        .await
+        .assert_json_path("status", "processed");
+    let revenuecat = app.resolve::<RevenueCat>().await;
+    assert_eq!(revenuecat.entitlements(&user(&fits.repeat(4))).await.unwrap().len(), 1);
+
+    let error = revenuecat
+        .apply_subscriber(
+            &user(&"u".repeat(256)),
+            &AppUserId::new("a"),
+            &revenuecat_for_laravel::Subscriber::from_response(&json!({ "subscriber": {} })).unwrap(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("longer than 255 characters"), "{error}");
+}
+
+#[laravel::test]
+async fn a_default_entitlement_that_does_not_fit_stops_the_application_from_booting() {
+    let error = configure()
+        .with_envs([("REVENUECAT_DEFAULT_ENTITLEMENT", "d".repeat(256).as_str())])
+        .create()
+        .boot()
+        .await
+        .expect_err("booting should fail")
+        .to_string();
+
+    assert!(error.contains("REVENUECAT_DEFAULT_ENTITLEMENT"), "{error}");
+}

@@ -579,6 +579,90 @@ impl Stored {
     }
 }
 
+/// The values of an event that are stored in columns of their own, with the most characters each
+/// column holds.
+#[derive(Clone, Debug)]
+pub struct Sized {
+    pub id: String,
+    pub user: String,
+    pub product: String,
+    pub entitlement: String,
+    pub store: String,
+    pub period_type: String,
+}
+
+/// Text of about `most` characters: one short, exactly as many, or one too many, in characters of
+/// one, two or three bytes.
+fn text_near(most: usize) -> impl Strategy<Value = String> {
+    (
+        prop_oneof![2 => Just(most - 1), 3 => Just(most), 2 => Just(most + 1)],
+        prop::sample::select(vec!['X', 'É', '漢']),
+    )
+        .prop_map(|(length, character)| std::iter::repeat_n(character, length).collect())
+}
+
+/// Events whose stored values are each at, just under or just over what their column holds.
+pub fn sized() -> impl Strategy<Value = Sized> {
+    (
+        text_near(255),
+        text_near(255),
+        text_near(255),
+        text_near(255),
+        text_near(32),
+        text_near(32),
+    )
+        .prop_map(|(id, user, product, entitlement, store, period_type)| Sized {
+            id,
+            user,
+            product,
+            entitlement,
+            store,
+            period_type,
+        })
+}
+
+impl Sized {
+    /// Whether every value fits its column.
+    pub fn fits(&self) -> bool {
+        [&self.id, &self.user, &self.product, &self.entitlement]
+            .iter()
+            .all(|value| value.chars().count() <= 255)
+            && [&self.store, &self.period_type]
+                .iter()
+                .all(|value| value.chars().count() <= 32)
+    }
+
+    /// The webhook body of a purchase with these values.
+    pub fn body(&self, base: i64) -> String {
+        body(&json!({
+            "id": self.id,
+            "type": "INITIAL_PURCHASE",
+            "app_user_id": self.user,
+            "product_id": self.product,
+            "entitlement_ids": [self.entitlement],
+            "store": self.store,
+            "environment": "PRODUCTION",
+            "period_type": self.period_type,
+            "purchased_at_ms": base - DAY,
+            "expiration_at_ms": base + DAY,
+            "event_timestamp_ms": base - 1_000,
+        }))
+    }
+
+    /// Whether this is the one entitlement stored for its user, value for value.
+    pub fn is_stored_as(&self, stored: &[Entitlement]) -> bool {
+        let [row] = stored else { return false };
+
+        row.user_id == self.user.as_str()
+            && row.entitlement == self.entitlement
+            && row.product_id.as_deref() == Some(self.product.as_str())
+            && row.store.as_deref() == Some(self.store.as_str())
+            && row.period_type.as_deref() == Some(self.period_type.as_str())
+            && row.last_event_id.as_deref() == Some(self.id.as_str())
+            && row.app_user_id.as_ref().is_some_and(|id| id == self.user.as_str())
+    }
+}
+
 /// Deliver the event made from one fact.
 pub async fn deliver(service: &RevenueCat, base: i64, facts: &[Fact], index: usize) -> laravel::Result<Handled> {
     let Value::Object(event) = event_json(base, index, &facts[index]) else {

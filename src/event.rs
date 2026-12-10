@@ -7,6 +7,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::ids::AppUserId;
+use crate::lengths;
 use laravel::time::Timestamp;
 
 /// The type of a webhook event. The types this package acts on each have a variant; every other
@@ -207,6 +208,14 @@ pub enum InvalidPayload {
     /// The event has no `type`.
     #[error("The webhook event has no type.")]
     NoType,
+    /// One of the event's values has more characters than its column holds.
+    #[error("The webhook event's {field} is longer than {most} characters.")]
+    TooLong {
+        /// The value's name in the webhook body.
+        field: &'static str,
+        /// The most characters it may have.
+        most: usize,
+    },
 }
 
 /// One webhook event. Text fields are trimmed, and blank ones are `None`. Times are milliseconds
@@ -270,6 +279,16 @@ impl WebhookEvent {
 
         let mut parsed = Self::from_event(event)?;
         parsed.api_version = text(payload.get("api_version"));
+        if parsed
+            .api_version
+            .as_deref()
+            .is_some_and(|version| !lengths::fits(version, lengths::API_VERSION))
+        {
+            return Err(InvalidPayload::TooLong {
+                field: "api_version",
+                most: lengths::API_VERSION,
+            });
+        }
 
         Ok(parsed)
     }
@@ -294,7 +313,7 @@ impl WebhookEvent {
             entitlement_ids.extend(get("entitlement_id"));
         }
 
-        Ok(Self {
+        let parsed = Self {
             id,
             event_type,
             app_user_id: get("app_user_id"),
@@ -314,7 +333,30 @@ impl WebhookEvent {
             event_timestamp_ms: time("event_timestamp_ms"),
             api_version: None,
             raw: Value::Object(event.clone()),
-        })
+        };
+        parsed.fitting()
+    }
+
+    /// The event, if every value that is stored in a column of its own fits that column.
+    fn fitting(self) -> Result<Self, InvalidPayload> {
+        let stored = [
+            ("id", Some(self.id.as_str()), lengths::ID),
+            ("type", Some(self.event_type.as_str()), lengths::EVENT_TYPE),
+            ("app_user_id", self.app_user_id.as_deref(), lengths::ID),
+            ("product_id", self.product_id.as_deref(), lengths::ID),
+            ("store", self.store.as_deref(), lengths::LABEL),
+            ("environment", self.environment.as_deref(), lengths::LABEL),
+            ("period_type", self.period_type.as_deref(), lengths::LABEL),
+        ];
+        let entitlements = self
+            .entitlement_ids
+            .iter()
+            .map(|id| ("entitlement_ids", Some(id.as_str()), lengths::ID));
+
+        match lengths::first_too_long(stored.into_iter().chain(entitlements)) {
+            Some((field, most)) => Err(InvalidPayload::TooLong { field, most }),
+            None => Ok(self),
+        }
     }
 
     /// Whether this package understands the body's format: webhook API version 1, or no
@@ -867,6 +909,75 @@ mod tests {
         assert_eq!(first.id, again.id);
         assert_ne!(first.id, other.id);
         assert_eq!(first.id.len(), 64);
+    }
+
+    #[test]
+    fn refuses_values_that_do_not_fit_their_columns() {
+        let with = |field: &str, length: usize| {
+            let mut event = json!({ "type": "RENEWAL" });
+            event[field] = json!("é".repeat(length));
+            let Value::Object(event) = event else { unreachable!() };
+            WebhookEvent::from_event(&event).map(|_| ())
+        };
+
+        for (field, most) in [
+            ("id", 255),
+            ("type", 64),
+            ("app_user_id", 255),
+            ("product_id", 255),
+            ("store", 32),
+            ("environment", 32),
+            ("period_type", 32),
+        ] {
+            assert_eq!(with(field, most), Ok(()), "{field}");
+            assert_eq!(
+                with(field, most + 1),
+                Err(InvalidPayload::TooLong { field, most }),
+                "{field}"
+            );
+        }
+        // Kept only inside the stored body, so any length is fine.
+        assert_eq!(with("original_app_user_id", 300), Ok(()));
+        assert_eq!(with("cancel_reason", 300), Ok(()));
+
+        let entitlements = |length: usize, key: &str| {
+            let mut event = json!({ "type": "RENEWAL" });
+            event[key] = if key == "entitlement_id" {
+                json!("e".repeat(length))
+            } else {
+                json!(["pro", "e".repeat(length)])
+            };
+            let Value::Object(event) = event else { unreachable!() };
+            WebhookEvent::from_event(&event).map(|_| ())
+        };
+        let too_long = Err(InvalidPayload::TooLong {
+            field: "entitlement_ids",
+            most: 255,
+        });
+        assert_eq!(entitlements(255, "entitlement_ids"), Ok(()));
+        assert_eq!(entitlements(256, "entitlement_ids"), too_long);
+        assert_eq!(entitlements(256, "entitlement_id"), too_long);
+
+        let version = |length: usize| {
+            let body = json!({ "api_version": "1".repeat(length), "event": { "type": "RENEWAL" } }).to_string();
+            WebhookEvent::from_body(body.as_bytes()).map(|_| ())
+        };
+        assert_eq!(version(16), Ok(()));
+        assert_eq!(
+            version(17),
+            Err(InvalidPayload::TooLong {
+                field: "api_version",
+                most: 16
+            })
+        );
+        assert_eq!(
+            InvalidPayload::TooLong {
+                field: "store",
+                most: 32
+            }
+            .to_string(),
+            "The webhook event's store is longer than 32 characters."
+        );
     }
 
     #[test]
