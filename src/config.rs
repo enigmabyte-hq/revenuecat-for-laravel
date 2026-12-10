@@ -7,6 +7,7 @@ use laravel::config::Section;
 /// Settings for the package, read from the environment.
 ///
 /// Override any of them in `src/app.rs` with `config.section_mut::<RevenueCatConfig>()`.
+#[non_exhaustive]
 #[derive(Clone, PartialEq, Eq, Section)]
 pub struct RevenueCatConfig {
     /// The exact `Authorization` header value you entered in RevenueCat's webhook settings, at
@@ -55,11 +56,12 @@ pub struct RevenueCatConfig {
 }
 
 /// A store environment purchases are made in.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Environment {
     /// Real purchases.
     Production,
-    /// Test purchases: the stores' sandboxes, TestFlight, RevenueCat's test store.
+    /// Test purchases: the stores' sandboxes, `TestFlight`, RevenueCat's test store.
     Sandbox,
 }
 

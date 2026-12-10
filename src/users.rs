@@ -14,13 +14,9 @@ pub type UsersFuture<'a, T> = Pin<Box<dyn Future<Output = laravel::Result<T>> + 
 /// Your mobile app logs in to RevenueCat with an app user id, usually your user's id. The package
 /// stores your user id as text beside each entitlement, so integer, UUID and ULID keys all work.
 ///
-/// The default, [`AppUserIdIsUserId`], treats the app user id as the user id. Implement this
-/// trait when they differ, or to check that the user exists, and bind it in your application's
-/// `with_services`, which runs after the package's provider:
-///
-/// ```ignore
-/// app.singleton_as(|_| async { Ok(Arc::new(ByPublicId) as Arc<dyn Users>) });
-/// ```
+/// [`AppUserIdIsUserId`] treats the app user id as the user id. Implement this trait when they
+/// differ, or to check that the user exists, and give yours to
+/// [`RevenueCatServiceProvider::new`](crate::RevenueCatServiceProvider::new).
 ///
 /// ```
 /// use revenuecat_for_laravel::{AppUserId, UserId, Users, UsersFuture};
@@ -50,7 +46,8 @@ pub trait Users: Send + Sync + 'static {
     fn app_user_id<'a>(&'a self, user_id: &'a UserId) -> UsersFuture<'a, AppUserId>;
 }
 
-/// The default [`Users`]: the app user id is the user id. RevenueCat's anonymous ids
+/// [`Users`] for applications whose mobile app logs in to RevenueCat with the user's id: the app
+/// user id is the user id. RevenueCat's anonymous ids
 /// (`$RCAnonymousID:...`) are never taken for a user.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AppUserIdIsUserId;

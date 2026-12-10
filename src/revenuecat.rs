@@ -29,6 +29,7 @@ pub const SUBSCRIBER_REFRESH: &str = "SUBSCRIBER_REFRESH";
 pub const MAX_EARLY_MS: i64 = 300_000;
 
 /// One entitlement one purchase grants one of your users.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Entitlement {
     /// Your user id.
@@ -87,6 +88,7 @@ impl Entitlement {
 }
 
 /// What became of a webhook delivery.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Handled {
     /// The `Authorization` header was missing or wrong, or none is configured. Answered with 401.
@@ -177,6 +179,7 @@ impl Handled {
 /// The event is marked applied before your listeners run, so RevenueCat's retry of a delivery
 /// whose listener failed is a duplicate and runs no listener again. Push work that can fail onto
 /// your queue as a job, which retries it.
+#[non_exhaustive]
 #[derive(Clone, Debug, Event)]
 pub struct WebhookProcessed {
     /// The event.
@@ -190,6 +193,48 @@ pub struct WebhookProcessed {
     /// Whether `revenuecat:replay` applied the event, perhaps long after it happened, rather than a
     /// delivery from RevenueCat. Skip receipts and welcome messages for these.
     pub replayed: bool,
+}
+
+/// A webhook event that may be applied: one whose delivery passed the `Authorization` check in
+/// [`RevenueCat::verify`], or one you vouch for with [`trusted`](Self::trusted).
+/// [`RevenueCat::process`] takes nothing else, so a body can't reach it unchecked:
+///
+/// ```compile_fail
+/// # async fn apply(revenuecat: revenuecat_for_laravel::RevenueCat, body: &[u8]) {
+/// let event = revenuecat_for_laravel::WebhookEvent::from_body(body).unwrap();
+/// revenuecat.process(&event).await;
+/// # }
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Verified(WebhookEvent);
+
+impl Verified {
+    /// Vouch for an event that didn't come through [`RevenueCat::verify`]: one you checked
+    /// yourself, took off your own queue, or built in a test.
+    #[must_use]
+    pub fn trusted(event: WebhookEvent) -> Self {
+        Self(event)
+    }
+
+    /// The event.
+    #[must_use]
+    pub fn event(&self) -> &WebhookEvent {
+        &self.0
+    }
+
+    /// The event, owned.
+    #[must_use]
+    pub fn into_event(self) -> WebhookEvent {
+        self.0
+    }
+}
+
+impl std::ops::Deref for Verified {
+    type Target = WebhookEvent;
+
+    fn deref(&self) -> &WebhookEvent {
+        &self.0
+    }
 }
 
 /// The package's service. Inject it with `Inject<RevenueCat>`.
@@ -208,6 +253,7 @@ impl fmt::Debug for RevenueCat {
 }
 
 /// What [`RevenueCat::replay`] did, by outcome.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Replayed {
     /// Events applied now.
@@ -228,15 +274,16 @@ pub struct Replayed {
 
 impl Replayed {
     fn count(&mut self, handled: &Handled) {
-        match handled {
-            Handled::Processed { .. } => self.processed += 1,
-            Handled::Ignored { .. } => self.ignored += 1,
-            Handled::OtherEnvironment { .. } => self.other_environment += 1,
-            Handled::Unsupported { .. } => self.unsupported += 1,
-            Handled::Incomplete { .. } => self.incomplete += 1,
-            Handled::Duplicate { .. } => self.duplicate += 1,
-            Handled::Unauthorized | Handled::Invalid(_) => self.unreadable += 1,
-        }
+        let counter = match handled {
+            Handled::Processed { .. } => &mut self.processed,
+            Handled::Ignored { .. } => &mut self.ignored,
+            Handled::OtherEnvironment { .. } => &mut self.other_environment,
+            Handled::Unsupported { .. } => &mut self.unsupported,
+            Handled::Incomplete { .. } => &mut self.incomplete,
+            Handled::Duplicate { .. } => &mut self.duplicate,
+            Handled::Unauthorized | Handled::Invalid(_) => &mut self.unreadable,
+        };
+        *counter = counter.saturating_add(1);
     }
 }
 
@@ -414,23 +461,29 @@ impl RevenueCat {
             .into()
     }
 
-    /// Check, read and apply one webhook delivery: what the package's route does.
-    pub async fn handle_webhook(&self, authorization: Option<&str>, body: &[u8]) -> laravel::Result<Handled> {
+    /// Check one webhook delivery's `Authorization` header and read its body. The error is what
+    /// to answer RevenueCat with: [`Handled::Unauthorized`] or [`Handled::Invalid`].
+    pub fn verify(&self, authorization: Option<&str>, body: &[u8]) -> Result<Verified, Handled> {
         if !self.authorized(authorization) {
-            return Ok(Handled::Unauthorized);
+            return Err(Handled::Unauthorized);
         }
 
-        match WebhookEvent::from_body(body) {
+        WebhookEvent::from_body(body).map(Verified).map_err(Handled::Invalid)
+    }
+
+    /// Check, read and apply one webhook delivery: what the package's route does.
+    pub async fn handle_webhook(&self, authorization: Option<&str>, body: &[u8]) -> laravel::Result<Handled> {
+        match self.verify(authorization, body) {
             Ok(event) => self.process(&event).await,
-            Err(invalid) => Ok(Handled::Invalid(invalid)),
+            Err(refused) => Ok(refused),
         }
     }
 
     /// Apply one webhook event, once. A repeated delivery of an applied event is a
     /// [`Handled::Duplicate`]; an event older than what an entitlement already holds is recorded
     /// but leaves that entitlement as it is, so deliveries can arrive in any order.
-    pub async fn process(&self, event: &WebhookEvent) -> laravel::Result<Handled> {
-        self.apply(event, false).await
+    pub async fn process(&self, event: &Verified) -> laravel::Result<Handled> {
+        self.apply(event.event(), false).await
     }
 
     async fn apply(&self, event: &WebhookEvent, replayed: bool) -> laravel::Result<Handled> {
@@ -640,7 +693,7 @@ impl RevenueCat {
             for unapplied in batch {
                 match WebhookEvent::from_body(unapplied.payload.as_bytes()) {
                     Ok(event) => replayed.count(&self.apply(&event, true).await?),
-                    Err(_) => replayed.unreadable += 1,
+                    Err(_) => replayed.unreadable = replayed.unreadable.saturating_add(1),
                 }
             }
         }
@@ -648,11 +701,23 @@ impl RevenueCat {
         Ok(replayed)
     }
 
+    /// Delete recorded events that arrived more than `days` days ago and still aren't applied:
+    /// ones for customers who never became users, from an environment you don't accept, or in a
+    /// format no release understood. Returns how many. `revenuecat:replay` can't apply them
+    /// afterwards.
+    pub async fn prune_unapplied(&self, days: u32) -> laravel::Result<u64> {
+        db::table(EVENTS)
+            .filter(col("processed_at").is_null() & col("received_at").lt(days_ago(days)))
+            .delete()
+            .await
+    }
+
     /// Delete recorded events applied more than `days` days ago, and return how many. Their
     /// bodies hold customers' subscriber attributes, which you may not want to keep. Events not
-    /// applied yet are kept for `revenuecat:replay`.
+    /// applied yet are kept for `revenuecat:replay`; [`prune_unapplied`](Self::prune_unapplied)
+    /// deletes those.
     pub async fn prune(&self, days: u32) -> laravel::Result<u64> {
-        let before = now_ms() - i64::from(days) * 86_400_000;
+        let before = days_ago(days);
 
         db::table(EVENTS)
             .filter(col("processed_at").is_not_null() & col("processed_at").lt(before))
@@ -952,6 +1017,10 @@ fn named_entitlements(event: &WebhookEvent, access: Access, default: Option<&str
 /// [`MAX_EARLY_MS`] after it arrived.
 fn dated(carried: Option<i64>, arrived: i64) -> i64 {
     carried.unwrap_or(arrived).min(arrived.saturating_add(MAX_EARLY_MS))
+}
+
+fn days_ago(days: u32) -> i64 {
+    now_ms().saturating_sub(i64::from(days).saturating_mul(86_400_000))
 }
 
 fn now_ms() -> i64 {

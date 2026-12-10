@@ -195,6 +195,7 @@ pub(crate) struct Incomplete;
 pub const TEMPORARY_GRANT_MS: i64 = 86_400_000;
 
 /// Why a webhook body was refused.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum InvalidPayload {
     /// The body isn't JSON.
@@ -213,6 +214,7 @@ pub enum InvalidPayload {
 ///
 /// Its `Debug` output leaves out [`raw`](Self::raw), whose subscriber attributes can hold email
 /// addresses, phone numbers and device ids.
+#[non_exhaustive]
 #[derive(Clone, PartialEq, Eq, Serialize)]
 pub struct WebhookEvent {
     /// RevenueCat's event id. An event without one gets a SHA-256 of its JSON instead, so a

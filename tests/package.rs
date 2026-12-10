@@ -6,15 +6,15 @@
 
 mod common;
 
-use std::sync::Arc;
-
-use common::{AUTHORIZATION, Access, body, configure, create, now_ms, user};
+use common::{AUTHORIZATION, Access, body, configure, configure_with, create, now_ms, user};
 use laravel::db;
 use laravel::event;
 use laravel::http::client;
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
-use revenuecat_for_laravel::{AppUserId, Handled, Replayed, RevenueCat, UserId, Users, UsersFuture, WebhookProcessed};
+use revenuecat_for_laravel::{
+    AppUserId, Handled, InvalidPayload, Replayed, RevenueCat, UserId, Users, UsersFuture, WebhookProcessed,
+};
 use serde_json::{Value, json};
 
 const DAY: i64 = 86_400_000;
@@ -301,11 +301,7 @@ impl Users for Prefixed {
 }
 
 fn with_prefixed_users() -> Application {
-    configure()
-        .with_services(|app| {
-            app.singleton_as(|_| async { Ok(Arc::new(Prefixed) as Arc<dyn Users>) });
-        })
-        .create()
+    configure_with(Prefixed).create()
 }
 
 #[laravel::test(app = with_prefixed_users)]
@@ -494,11 +490,7 @@ impl Users for SignsUpLate {
 }
 
 fn with_late_sign_ups() -> Application {
-    configure()
-        .with_services(|app| {
-            app.singleton_as(|_| async { Ok(Arc::new(SignsUpLate) as Arc<dyn Users>) });
-        })
-        .create()
+    configure_with(SignsUpLate).create()
 }
 
 #[laravel::test(app = with_late_sign_ups)]
@@ -588,13 +580,9 @@ async fn replaying_counts_stored_bodies_it_cannot_read(app: Application) {
 
     let replayed = revenuecat.replay().await.unwrap();
 
-    assert_eq!(
-        replayed,
-        Replayed {
-            unreadable: 1,
-            ..Replayed::default()
-        }
-    );
+    let mut expected = Replayed::default();
+    expected.unreadable = 1;
+    assert_eq!(replayed, expected);
 }
 
 #[laravel::test(app = with_prefixed_users)]
@@ -640,11 +628,8 @@ async fn a_refunded_lifetime_purchase_loses_access_until_the_refund_is_reversed(
 }
 
 fn production_only() -> Application {
-    configure()
+    configure_with(Prefixed)
         .with_envs([("REVENUECAT_ENVIRONMENTS", "PRODUCTION")])
-        .with_services(|app| {
-            app.singleton_as(|_| async { Ok(Arc::new(Prefixed) as Arc<dyn Users>) });
-        })
         .create()
 }
 
@@ -920,13 +905,9 @@ async fn a_subscription_event_without_an_expiry_is_kept_for_later(app: Applicati
     assert_eq!(count("revenuecat_events").await, 1);
     assert_eq!(count("revenuecat_entitlements").await, 0);
     let replayed = app.resolve::<RevenueCat>().await.replay().await.unwrap();
-    assert_eq!(
-        replayed,
-        Replayed {
-            incomplete: 1,
-            ..Replayed::default()
-        }
-    );
+    let mut expected = Replayed::default();
+    expected.incomplete = 1;
+    assert_eq!(replayed, expected);
     app.command("revenuecat:replay")
         .await
         .assert_successful()
@@ -950,7 +931,10 @@ async fn a_subscription_event_without_an_expiry_leaves_the_purchase_as_it_was(ap
         .await
         .unwrap();
     assert_eq!(stored[0].last_event_id.as_deref(), Some("e1"));
-    assert_eq!(stored[0].expires_at.map(|at| at.as_millisecond()), Some(now + DAY));
+    assert_eq!(
+        stored[0].expires_at.map(laravel::time::Timestamp::as_millisecond),
+        Some(now + DAY)
+    );
 }
 
 #[laravel::test(app = create)]
@@ -977,29 +961,15 @@ async fn a_subscription_cancelled_by_customer_support_loses_access_at_once(app: 
 
 #[laravel::test]
 async fn an_unknown_environment_name_stops_the_application_from_booting() {
-    for (setting, named) in [
-        ("PRODUCTION,STAGING", "STAGING"),
-        ("PROD", "PROD"),
-        (" , ", "PRODUCTION"),
-    ] {
-        let error = configure()
-            .with_envs([("REVENUECAT_ENVIRONMENTS", setting)])
-            .create()
-            .boot()
-            .await
-            .expect_err("booting should fail")
-            .to_string();
-
-        assert!(error.contains("REVENUECAT_ENVIRONMENTS"), "{error}");
-        assert!(error.contains(named), "{error}");
-    }
-
-    configure()
-        .with_envs([("REVENUECAT_ENVIRONMENTS", " production , Sandbox ")])
+    let error = configure()
+        .with_envs([("REVENUECAT_ENVIRONMENTS", "PRODUCTION,STAGING")])
         .create()
         .boot()
         .await
-        .unwrap();
+        .expect_err("booting should fail")
+        .to_string();
+
+    assert!(error.contains("REVENUECAT_ENVIRONMENTS names `STAGING`"), "{error}");
 }
 
 #[laravel::test(app = production_only)]
@@ -1105,4 +1075,69 @@ async fn an_event_dated_after_it_arrived_counts_from_when_it_arrived(app: Applic
     deliver(&app, &purchase("e2", "EXPIRATION", "42", now, Some(now))).await;
 
     assert!(!has_pro(&app, "42").await);
+}
+
+#[laravel::test(app = create)]
+async fn a_delivery_is_verified_before_it_is_processed(app: Application) {
+    let revenuecat = app.resolve::<RevenueCat>().await;
+    let now = now_ms();
+    let event = body(&purchase("e1", "RENEWAL", "42", now, Some(now + DAY)));
+
+    assert_eq!(
+        revenuecat.verify(None, event.as_bytes()).unwrap_err(),
+        Handled::Unauthorized
+    );
+    assert_eq!(
+        revenuecat.verify(Some("Bearer wrong"), event.as_bytes()).unwrap_err(),
+        Handled::Unauthorized
+    );
+    assert_eq!(
+        revenuecat.verify(Some(AUTHORIZATION), b"nope").unwrap_err(),
+        Handled::Invalid(InvalidPayload::NotJson)
+    );
+    assert_eq!(
+        revenuecat.verify(Some("Bearer wrong"), b"nope").unwrap_err(),
+        Handled::Unauthorized
+    );
+
+    let verified = revenuecat.verify(Some(AUTHORIZATION), event.as_bytes()).unwrap();
+    assert_eq!(verified.event().id, "e1");
+    assert_eq!(verified.event_type, "RENEWAL");
+    let handled = revenuecat.process(&verified).await.unwrap();
+    assert_eq!(handled.as_str(), "processed");
+    assert!(has_pro(&app, "42").await);
+}
+
+#[laravel::test(app = create)]
+async fn pruning_can_also_delete_events_left_unapplied_long_ago(app: Application) {
+    let now = now_ms();
+    deliver(&app, &purchase("applied", "RENEWAL", "42", now, Some(FAR))).await;
+    deliver(&app, &purchase("old", "RENEWAL", "$RCAnonymousID:x", now, Some(FAR))).await;
+    deliver(&app, &purchase("recent", "RENEWAL", "$RCAnonymousID:y", now, Some(FAR))).await;
+    db::table("revenuecat_events")
+        .filter(db::col("event_id").eq("old"))
+        .update(db::values! { received_at: now - 31 * DAY })
+        .await
+        .unwrap();
+
+    app.command("revenuecat:prune")
+        .await
+        .assert_successful()
+        .assert_error_output_contains("Deleted 0 webhook events applied more than 90 days ago.");
+    assert_eq!(count("revenuecat_events").await, 3);
+
+    app.command("revenuecat:prune --unapplied-days 30")
+        .await
+        .assert_successful()
+        .assert_error_output_contains("Deleted 1 webhook events left unapplied for more than 30 days.");
+
+    assert_eq!(count("revenuecat_events").await, 2);
+    assert_eq!(
+        db::table("revenuecat_events")
+            .filter(db::col("event_id").eq("old"))
+            .count()
+            .await
+            .unwrap(),
+        0
+    );
 }

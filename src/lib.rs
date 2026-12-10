@@ -8,6 +8,18 @@
 //! [RevenueCat]: https://www.revenuecat.com
 //! [Laravel for Rust]: https://laravel.com/rust
 
+// Library code never panics on what it is sent or on what the database holds.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::panic,
+        clippy::unwrap_used
+    )
+)]
+
 mod config;
 mod event;
 mod ids;
@@ -20,7 +32,9 @@ pub use config::{Environment, RevenueCatConfig};
 pub use event::{EventType, InvalidPayload, TEMPORARY_GRANT_MS, WebhookEvent};
 pub use ids::{AppUserId, EntitlementId, UserId};
 pub use provider::{RevenueCatServiceProvider, prune, refresh, replay, webhook};
-pub use revenuecat::{Entitlement, Handled, MAX_EARLY_MS, Replayed, RevenueCat, SUBSCRIBER_REFRESH, WebhookProcessed};
+pub use revenuecat::{
+    Entitlement, Handled, MAX_EARLY_MS, Replayed, RevenueCat, SUBSCRIBER_REFRESH, Verified, WebhookProcessed,
+};
 pub use subscriber::{Subscriber, SubscriberEntitlement};
 pub use users::{AppUserIdIsUserId, Users, UsersFuture};
 
@@ -29,7 +43,7 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 
     bytes
         .iter()
-        .fold(String::with_capacity(bytes.len() * 2), |mut out, byte| {
+        .fold(String::with_capacity(bytes.len().saturating_mul(2)), |mut out, byte| {
             let _ = write!(out, "{byte:02x}");
             out
         })

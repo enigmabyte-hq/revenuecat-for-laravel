@@ -14,8 +14,8 @@ use laravel::testing::prelude::*;
 use laravel::time::Timestamp;
 use proptest::prelude::*;
 use revenuecat_for_laravel::{
-    AppUserId, Entitlement, EntitlementId, Handled, RevenueCat, RevenueCatServiceProvider, Subscriber,
-    SubscriberEntitlement, UserId, WebhookEvent,
+    AppUserId, AppUserIdIsUserId, Entitlement, EntitlementId, Handled, RevenueCat, RevenueCatServiceProvider,
+    Subscriber, SubscriberEntitlement, UserId, Users, Verified, WebhookEvent,
 };
 use serde_json::{Value, json};
 
@@ -27,6 +27,11 @@ pub const AUTHORIZATION: &str = "Bearer test-webhook-authorization";
 /// Each test gets a SQLite file of its own, named after the test's thread, so tests don't wait on
 /// each other's write lock.
 pub fn configure() -> ApplicationBuilder {
+    configure_with(AppUserIdIsUserId)
+}
+
+/// The application under test, with these users.
+pub fn configure_with(users: impl Users) -> ApplicationBuilder {
     let thread = std::thread::current();
     let test: String = thread
         .name()
@@ -47,8 +52,8 @@ pub fn configure() -> ApplicationBuilder {
             ("REVENUECAT_WEBHOOK_AUTHORIZATION", AUTHORIZATION),
             ("REVENUECAT_SECRET_KEY", "sk_test_key"),
         ])
-        .with_providers(|providers| {
-            providers.add(RevenueCatServiceProvider);
+        .with_providers(move |providers| {
+            providers.add(RevenueCatServiceProvider::new(users));
         })
         .refresh_database()
 }
@@ -487,7 +492,7 @@ pub async fn deliver(service: &RevenueCat, base: i64, facts: &[Fact], index: usi
         unreachable!()
     };
     let event = WebhookEvent::from_event(&event).map_err(|error| laravel::abort_with(500, error.to_string()))?;
-    service.process(&event).await
+    service.process(&Verified::trusted(event)).await
 }
 
 /// Every stored entitlement of every user, sorted.
