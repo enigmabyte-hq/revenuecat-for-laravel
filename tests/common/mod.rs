@@ -72,8 +72,17 @@ pub fn now_ms() -> i64 {
     laravel::now().timestamp().as_millisecond()
 }
 
+/// Make every applied event one that was applied this long ago.
+pub async fn applied_minutes_ago(minutes: i64) {
+    laravel::db::table("revenuecat_events")
+        .filter(laravel::db::col("processed_at").is_not_null())
+        .update(laravel::db::values! { processed_at: now_ms() - minutes * 60_000 })
+        .await
+        .unwrap();
+}
+
 const DAY: i64 = 86_400_000;
-const USERS: [&str; 2] = ["1", "user-b"];
+pub const USERS: [&str; 2] = ["1", "user-b"];
 const PRODUCTS: [(&str, &str); 3] = [
     ("APP_STORE", "pro_monthly"),
     ("PLAY_STORE", "pro_monthly"),
@@ -566,6 +575,21 @@ pub fn facts_from_other_environments() -> impl Strategy<Value = Vec<(Fact, Optio
     )
 }
 
+/// Whether the event made from a fact is about one of the users: for them, or a transfer away
+/// from them.
+pub fn is_about_a_user(fact: &Fact) -> bool {
+    fact.user.is_some() || (TYPES[fact.event_type] == "TRANSFER" && fact.from.is_some())
+}
+
+/// Forget every user, and return how many recorded events were deleted.
+pub async fn forget_everyone(service: &RevenueCat) -> u64 {
+    let mut events = 0;
+    for user_id in USERS {
+        events += service.forget(&user(user_id)).await.unwrap().events;
+    }
+    events
+}
+
 /// Deliver the event made from one fact, as coming from `environment`.
 pub async fn deliver_from(
     service: &RevenueCat,
@@ -599,6 +623,15 @@ pub async fn granting(service: &RevenueCat) -> Vec<Stored> {
 }
 
 impl Stored {
+    pub fn entitlement(&self) -> &str {
+        &self.entitlement
+    }
+
+    /// Whether the row has neither ended nor expired at `moment`.
+    pub fn grants_access_at(&self, moment: i64) -> bool {
+        self.active && self.expires_at.is_none_or(|expires_at| expires_at > moment)
+    }
+
     pub fn last_event_type(&self) -> &str {
         &self.last_event_type
     }
@@ -628,13 +661,14 @@ pub struct Sized {
 /// one, two or three bytes.
 fn text_near(most: usize) -> impl Strategy<Value = String> {
     (
-        prop_oneof![2 => Just(most - 1), 3 => Just(most), 2 => Just(most + 1)],
+        prop_oneof![3 => Just(most - 1), 4 => Just(most), 1 => Just(most + 1)],
         prop::sample::select(vec!['X', 'É', '漢']),
     )
         .prop_map(|(length, character)| std::iter::repeat_n(character, length).collect())
 }
 
-/// Events whose stored values are each at, just under or just over what their column holds.
+/// Events whose stored values are each at, just under or just over what their column holds. One
+/// in five has a NUL character in one of them.
 pub fn sized() -> impl Strategy<Value = Sized> {
     (
         text_near(255),
@@ -643,26 +677,46 @@ pub fn sized() -> impl Strategy<Value = Sized> {
         text_near(255),
         text_near(32),
         text_near(32),
+        prop_oneof![4 => Just(None), 1 => (0_usize..6).prop_map(Some)],
     )
-        .prop_map(|(id, user, product, entitlement, store, period_type)| Sized {
-            id,
-            user,
-            product,
-            entitlement,
-            store,
-            period_type,
+        .prop_map(|(id, user, product, entitlement, store, period_type, nul)| {
+            let mut values = [id, user, product, entitlement, store, period_type];
+            if let Some(value) = nul.and_then(|index| values.get_mut(index)) {
+                // In place of its first character, so the value is as long as it was.
+                *value = std::iter::once('\0').chain(value.chars().skip(1)).collect();
+            }
+            let [id, user, product, entitlement, store, period_type] = values;
+
+            Sized {
+                id,
+                user,
+                product,
+                entitlement,
+                store,
+                period_type,
+            }
         })
 }
 
 impl Sized {
-    /// Whether every value fits its column.
+    /// Whether every value fits its column and holds no NUL character.
     pub fn fits(&self) -> bool {
+        let values = [
+            &self.id,
+            &self.user,
+            &self.product,
+            &self.entitlement,
+            &self.store,
+            &self.period_type,
+        ];
+
         [&self.id, &self.user, &self.product, &self.entitlement]
             .iter()
             .all(|value| value.chars().count() <= 255)
             && [&self.store, &self.period_type]
                 .iter()
                 .all(|value| value.chars().count() <= 32)
+            && values.iter().all(|value| !value.contains('\0'))
     }
 
     /// The webhook body of a purchase with these values.

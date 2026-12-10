@@ -39,7 +39,8 @@ pub type UsersFuture<'a, T> = Pin<Box<dyn Future<Output = laravel::Result<T>> + 
 pub trait Users: Send + Sync + 'static {
     /// Your user id for a customer known by these app user ids, most specific first, or `None`
     /// when none of them is one of your users. An event for an unknown customer is recorded but
-    /// left unapplied, so a later delivery can apply it.
+    /// left unapplied, so a later delivery can apply it. So is one for a user id longer than 255
+    /// characters or holding a NUL character, which is reported.
     fn find<'a>(&'a self, app_user_ids: &'a [AppUserId]) -> UsersFuture<'a, Option<UserId>>;
 
     /// The app user id to ask RevenueCat about for one of your users.
@@ -49,6 +50,9 @@ pub trait Users: Send + Sync + 'static {
 /// [`Users`] for applications whose mobile app logs in to RevenueCat with the user's id: the app
 /// user id is the user id. RevenueCat's anonymous ids
 /// (`$RCAnonymousID:...`) are never taken for a user.
+///
+/// It doesn't ask whether the user exists, so an event for a customer whose account you deleted
+/// is applied like any other. Implement [`Users`] yourself where accounts can be deleted.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AppUserIdIsUserId;
 

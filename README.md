@@ -64,6 +64,7 @@ REVENUECAT_SECRET_KEY=sk_...
 | `REVENUECAT_KEEP_SUBSCRIBER_ATTRIBUTES` | `false` | Whether recorded events keep the `subscriber_attributes` RevenueCat sends, such as email addresses. |
 | `REVENUECAT_PRUNE` | `true` | Whether `revenuecat:prune` runs daily on your schedule. |
 | `REVENUECAT_DEFAULT_ENTITLEMENT` | none | The entitlement for events that name none, if their access expires. A purchase that never expires (a consumable, say) gets nothing. |
+| `REVENUECAT_TRANSACTION_ATTEMPTS` | `5` | How many times a webhook or refresh is tried when the database picks its transaction as a deadlock victim. |
 
 ## Your users
 
@@ -75,7 +76,7 @@ providers.add(RevenueCatServiceProvider::new(ByPublicId));
 
 `Users` is asked before the event's transaction opens, so it can read another database connection.
 
-Your user ids are `UserId` and RevenueCat's are `AppUserId`, so one can't be passed for the other. Both are stored as text, so integer, UUID and ULID keys all work. An event for someone who isn't one of your users is recorded and answered with 200, and applied if RevenueCat delivers it again once they are.
+Your user ids are `UserId` and RevenueCat's are `AppUserId`, so one can't be passed for the other. Both are stored as text, so integer, UUID and ULID keys all work. An event for someone who isn't one of your users is recorded and answered with 200, and applied if RevenueCat delivers it again once they are. A user id longer than 255 characters, or holding a NUL character, is reported and counts as no user.
 
 Your app chooses its app user id. RevenueCat [recommends](https://www.revenuecat.com/docs/customers/identifying-customers) random ids, such as UUIDs, rather than sequential ones.
 
@@ -112,13 +113,17 @@ An `Entitlement` row has two checks. `entitlement.is_current()` says it has neit
 
 `store`, `environment`, `period_type`, `cancel_reason` and the event type are enums (`Store`, `Environment`, `PeriodType`, `CancelReason`, `EventType`). Each has an `Other(String)` for a name this release doesn't know, and compares with a `&str`, so `entitlement.store == Some(Store::AppStore)` and `event.event_type == "RENEWAL"` both work.
 
-`forget` is for when an account is deleted: it deletes the user's entitlements and the recorded events applied for them or naming their app user ids, and returns how many of each. RevenueCat's own records are not touched.
+`forget` is for when an account is deleted: it deletes the user's entitlements and the events recorded for them or naming their app user ids, applied or not, and returns how many of each. An event applied for another user that names them, such as a `TRANSFER` away from them, stays until it is pruned. RevenueCat's own records are not touched.
+
+A store subscription keeps running after an account is deleted, and its later events are applied like any other. `AppUserIdIsUserId` doesn't ask whether a user exists, so where accounts can be deleted, implement `Users` and find only the users you still have.
 
 A cancelled subscription keeps access until its expiry date. So does a paused one, until RevenueCat sends the `EXPIRATION`, which ends access at once. A `CANCELLATION` whose `cancel_reason` is `CUSTOMER_SUPPORT`, or that has no expiry, ends access at once (RevenueCat sends these for refunds), and a `REFUND_REVERSED` gives it back. Only a one-time purchase (`NON_RENEWING_PURCHASE`) can give access with no end: a subscription event without an expiry is recorded, answered with `incomplete` and left unapplied. A `TEMPORARY_ENTITLEMENT_GRANT` lasts a day at most, or until an `EXPIRATION` says the store didn't confirm it, and a billing grace period keeps access until it ends, unless `REVENUECAT_GRACE_PERIODS` is `false`. A `TRANSFER` ends what the users it moved purchases away from had under the app user ids it names, whether or not the customer it moved them to is one of your users. The user it moved them to gets them with the next event, or when you refresh them. Other events that aren't about entitlements, such as `TEST` or `EXPERIMENT_ENROLLMENT`, are recorded but unlock nothing.
 
-Purchases from a store environment that `REVENUECAT_ENVIRONMENTS` doesn't list are recorded but grant nothing. By default that means sandbox purchases (from TestFlight, say) count everywhere except where `APP_ENV` is `production`. A purchase that names no environment counts only where both environments do. RevenueCat's temporary grants name none, and always count.
+Purchases from a store environment that `REVENUECAT_ENVIRONMENTS` doesn't list are recorded but grant nothing. By default that means sandbox purchases (from TestFlight, say) count everywhere except where `APP_ENV` is `production`. A purchase that names no environment counts only where both environments do. Elsewhere, a refresh neither stores nor turns off an entitlement RevenueCat lists without one. RevenueCat's temporary grants name none, and always count.
 
-An event counts from the time RevenueCat gives it. One dated more than five minutes after it arrived counts from five minutes after it arrived.
+An event counts from the time RevenueCat gives it. One dated more than five minutes after it arrived counts from five minutes after it arrived, and a temporary grant's day runs from then.
+
+A delivery is answered with 400 and not recorded when a value stored in a column of its own is longer than the column or holds a NUL character, or when it names more than 100 entitlements or more than 100 users a `TRANSFER` moved purchases away from.
 
 ## Reacting to purchases
 
@@ -134,7 +139,7 @@ pub async fn welcome_to_pro(event: Event<WebhookProcessed>) -> laravel::Result<(
 }
 ```
 
-Listeners run after the event is marked applied. If one fails, the delivery is answered with an error, RevenueCat's retry is a duplicate, and the next `revenuecat:replay` dispatches the event again with `replayed` set, to every listener, including those that finished the first time. Keep listeners to quick steps that can run twice, and push work that can fail, such as sending an email, onto your queue as a job, which retries it.
+Listeners run after the event is marked applied. If one fails, the delivery is answered with an error, RevenueCat's retry is a duplicate, and a `revenuecat:replay` run five minutes or more after the event was applied dispatches it again with `replayed` set, to every listener, including those that finished the first time. Keep listeners to quick steps that can run twice, and push work that can fail, such as sending an email, onto your queue as a job, which retries it.
 
 To test a listener, build what it receives with `WebhookProcessed::new(event, user_id, entitlements)`, `Entitlement::new(user_id, Access::Pro)` and `WebhookEvent::from_event` on a JSON object.
 
@@ -142,7 +147,7 @@ When RevenueCat moves purchases between users (`TRANSFER`), refresh the user it 
 
 To serve the webhook from a route of your own, mount `revenuecat_for_laravel::handlers::webhook` on it, or call `verify`, which checks the header and reads the body, and `process`, which applies what it returns. `process` takes only a `Verified` event; `Verified::trusted` wraps one you checked yourself.
 
-`revenuecat:replay` applies recorded events that weren't applied when they arrived: after an upgrade that understands a new webhook format, once customers have signed up, or after you accept another environment. Its events reach listeners with `replayed` set, so you can skip receipts for old purchases. It also dispatches applied events whose listeners didn't all finish. Schedule it if you rely on either.
+`revenuecat:replay` applies recorded events that weren't applied when they arrived: after an upgrade that understands a new webhook format, once customers have signed up, or after you accept another environment. Its events reach listeners with `replayed` set, so you can skip receipts for old purchases. It also dispatches events applied more than five minutes ago whose listeners didn't all finish. Schedule it if you rely on either.
 
 ## Commands
 

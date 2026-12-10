@@ -1,5 +1,6 @@
-//! The most characters each stored text may have, as the migrations declare them. Every database
-//! then stores exactly what was checked: none refuses a value another would keep.
+//! What each stored text may hold: the most characters, as the migrations declare them, and no
+//! NUL character. Every database then stores exactly what was checked: none refuses a value
+//! another would keep.
 
 /// Ids, entitlements and products.
 pub(crate) const ID: usize = 255;
@@ -9,6 +10,19 @@ pub(crate) const EVENT_TYPE: usize = 64;
 pub(crate) const LABEL: usize = 32;
 /// Webhook API versions.
 pub(crate) const API_VERSION: usize = 16;
+
+/// The most entries a list may have when each entry costs a lookup or a write.
+pub(crate) const ENTRIES: usize = 100;
+
+/// The first of these values that holds a NUL character, by name.
+pub(crate) fn first_with_nul<'a>(
+    values: impl IntoIterator<Item = (&'static str, Option<&'a str>)>,
+) -> Option<&'static str> {
+    values
+        .into_iter()
+        .find(|(_, value)| value.is_some_and(|value| value.contains('\0')))
+        .map(|(name, _)| name)
+}
 
 /// Whether `value` has no more than `most` characters.
 pub(crate) fn fits(value: &str, most: usize) -> bool {
@@ -48,7 +62,22 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_first_value_with_a_nul_is_named() {
+        assert_eq!(first_with_nul([("a", Some("xx")), ("b", None)]), None);
+        assert_eq!(
+            first_with_nul([("a", Some("x")), ("b", Some("x\0")), ("c", Some("\0"))]),
+            Some("b")
+        );
+    }
+
     proptest::proptest! {
+        #[test]
+        fn a_value_with_a_nul_anywhere_is_named(before in "\\PC{0,8}", after in "\\PC{0,8}", nul: bool) {
+            let value = if nul { format!("{before}\0{after}") } else { format!("{before}{after}") };
+            proptest::prop_assert_eq!(first_with_nul([("value", Some(value.as_str()))]).is_some(), nul);
+        }
+
         #[test]
         fn a_value_fits_when_it_has_no_more_characters_than_allowed(value in "\\PC{0,40}", most in 0_usize..40) {
             proptest::prop_assert_eq!(fits(&value, most), value.chars().count() <= most);

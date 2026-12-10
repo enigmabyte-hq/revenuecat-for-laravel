@@ -217,6 +217,20 @@ pub enum InvalidPayload {
         /// The most characters it may have.
         most: usize,
     },
+    /// One of the event's values holds a NUL character, which not every database stores.
+    #[error("The webhook event's {field} holds a NUL character.")]
+    HasNul {
+        /// The value's name in the webhook body.
+        field: &'static str,
+    },
+    /// One of the event's lists has more entries than an event may have.
+    #[error("The webhook event's {field} has more than {most} entries.")]
+    TooMany {
+        /// The list's name in the webhook body.
+        field: &'static str,
+        /// The most entries it may have.
+        most: usize,
+    },
 }
 
 /// One webhook event. Text fields are trimmed, and blank ones are `None`. Times are milliseconds
@@ -281,15 +295,12 @@ impl WebhookEvent {
 
         let mut parsed = Self::from_event(event)?;
         parsed.api_version = text(payload.get("api_version"));
-        if parsed
-            .api_version
-            .as_deref()
-            .is_some_and(|version| !lengths::fits(version, lengths::API_VERSION))
-        {
-            return Err(InvalidPayload::TooLong {
-                field: "api_version",
-                most: lengths::API_VERSION,
-            });
+        let version = parsed.api_version.as_deref();
+        if lengths::first_with_nul([("api_version", version)]).is_some() {
+            return Err(InvalidPayload::HasNul { field: "api_version" });
+        }
+        if let Some((field, most)) = lengths::first_too_long([("api_version", version, lengths::API_VERSION)]) {
+            return Err(InvalidPayload::TooLong { field, most });
         }
 
         Ok(parsed)
@@ -336,11 +347,15 @@ impl WebhookEvent {
             api_version: None,
             raw: Value::Object(event.clone()),
         };
-        parsed.fitting()
+        match parsed.problem() {
+            Some(problem) => Err(problem),
+            None => Ok(parsed),
+        }
     }
 
-    /// The event, if every value that is stored in a column of its own fits that column.
-    fn fitting(self) -> Result<Self, InvalidPayload> {
+    /// Why the event can't be taken, if it can't: a value stored in a column of its own that
+    /// holds a NUL character or doesn't fit the column, or a list with too many entries.
+    fn problem(&self) -> Option<InvalidPayload> {
         let stored = [
             ("id", Some(self.id.as_str()), lengths::ID),
             ("type", Some(self.event_type.as_str()), lengths::EVENT_TYPE),
@@ -362,11 +377,26 @@ impl WebhookEvent {
             .entitlement_ids
             .iter()
             .map(|id| ("entitlement_ids", Some(id.as_str()), lengths::ID));
+        let values = || stored.into_iter().chain(entitlements.clone());
 
-        match lengths::first_too_long(stored.into_iter().chain(entitlements)) {
-            Some((field, most)) => Err(InvalidPayload::TooLong { field, most }),
-            None => Ok(self),
+        if let Some(field) = lengths::first_with_nul(values().map(|(field, value, _)| (field, value))) {
+            return Some(InvalidPayload::HasNul { field });
         }
+        if let Some((field, most)) = lengths::first_too_long(values()) {
+            return Some(InvalidPayload::TooLong { field, most });
+        }
+
+        // Each entitlement is a row to write, and each previous owner a user to look up.
+        [
+            ("entitlement_ids", &self.entitlement_ids),
+            ("transferred_from", &self.transferred_from),
+        ]
+        .into_iter()
+        .find(|(_, list)| list.len() > lengths::ENTRIES)
+        .map(|(field, _)| InvalidPayload::TooMany {
+            field,
+            most: lengths::ENTRIES,
+        })
     }
 
     /// Whether this package understands the body's format: webhook API version 1, or no
@@ -426,7 +456,7 @@ impl WebhookEvent {
     }
 
     /// The access this event gives its purchase, `None` for an event that isn't about
-    /// entitlements. `at` is when the event happened, for one that carries no time of its own.
+    /// entitlements. `at` is when the event happened, which a temporary grant counts its day from.
     /// `grace_periods` is whether a billing grace period extends the expiry.
     pub(crate) fn access(&self, at: i64, grace_periods: bool) -> Result<Option<Access>, Incomplete> {
         let expiry = self.expiry(grace_periods);
@@ -440,7 +470,7 @@ impl WebhookEvent {
                 expired_at => Access::Ended { expired_at },
             },
             Rule::Temporary => {
-                let limit = self.event_timestamp_ms.unwrap_or(at).saturating_add(TEMPORARY_GRANT_MS);
+                let limit = at.saturating_add(TEMPORARY_GRANT_MS);
                 Access::Until(expiry.map_or(limit, |expiry| expiry.min(limit)))
             }
         };
@@ -555,7 +585,7 @@ mod tests {
 
     use super::*;
 
-    /// What an event says by itself, with grace periods counted.
+    /// What an event says by itself, at the time it carries, with grace periods counted.
     trait Says {
         fn ends_access(&self) -> bool;
         fn expires_at_ms(&self) -> Option<i64>;
@@ -568,7 +598,7 @@ mod tests {
         }
 
         fn expires_at_ms(&self) -> Option<i64> {
-            match self.access(0, true) {
+            match self.access(self.event_timestamp_ms.unwrap_or(0), true) {
                 Ok(Some(Access::Until(expires_at))) => Some(expires_at),
                 _ => None,
             }
@@ -728,6 +758,87 @@ mod tests {
             "expiration_at_ms": at + 2 * TEMPORARY_GRANT_MS,
         }));
         assert_eq!(longer.expires_at_ms(), Some(at + TEMPORARY_GRANT_MS));
+    }
+
+    #[test]
+    fn a_temporary_grant_counts_its_day_from_the_time_it_is_given_not_the_one_it_carries() {
+        let ahead = event(json!({
+            "type": "TEMPORARY_ENTITLEMENT_GRANT",
+            "event_timestamp_ms": 4_000_000_000_000_i64,
+        }));
+        assert_eq!(
+            ahead.access(1_000, true),
+            Ok(Some(Access::Until(1_000 + TEMPORARY_GRANT_MS)))
+        );
+    }
+
+    #[test]
+    fn a_value_with_a_nul_character_is_refused() {
+        for field in [
+            "id",
+            "type",
+            "app_user_id",
+            "product_id",
+            "store",
+            "environment",
+            "period_type",
+        ] {
+            let mut body = json!({ "type": "INITIAL_PURCHASE" });
+            body[field] = json!("a\u{0}b");
+            let Value::Object(body) = body else { unreachable!() };
+
+            assert_eq!(
+                WebhookEvent::from_event(&body),
+                Err(InvalidPayload::HasNul { field }),
+                "{field}"
+            );
+        }
+        let Value::Object(entitlement) = json!({ "type": "RENEWAL", "entitlement_ids": ["pro", "\u{0}"] }) else {
+            unreachable!()
+        };
+        assert_eq!(
+            WebhookEvent::from_event(&entitlement),
+            Err(InvalidPayload::HasNul {
+                field: "entitlement_ids"
+            })
+        );
+        assert_eq!(
+            WebhookEvent::from_body(br#"{"api_version": "1.\u0000", "event": {"type": "TEST"}}"#),
+            Err(InvalidPayload::HasNul { field: "api_version" })
+        );
+        // Values that aren't stored in a column of their own are kept as they came.
+        assert!(WebhookEvent::from_body(br#"{"event": {"type": "TEST", "aliases": ["a\u0000"]}}"#).is_ok());
+    }
+
+    #[test]
+    fn a_list_with_more_than_a_hundred_entries_is_refused() {
+        let ids = |count: usize| (0..count).map(|n| format!("id-{n}")).collect::<Vec<_>>();
+        for field in ["entitlement_ids", "transferred_from"] {
+            let mut body = json!({ "type": "TRANSFER" });
+            body[field] = json!(ids(100));
+            let Value::Object(fits) = body.clone() else {
+                unreachable!()
+            };
+            assert!(WebhookEvent::from_event(&fits).is_ok(), "{field}");
+
+            body[field] = json!(ids(101));
+            let Value::Object(too_many) = body else { unreachable!() };
+            assert_eq!(
+                WebhookEvent::from_event(&too_many),
+                Err(InvalidPayload::TooMany { field, most: 100 }),
+                "{field}"
+            );
+        }
+        // Repeats count once, and lists that cost one lookup together have no limit.
+        let Value::Object(repeated) = json!({
+            "type": "TRANSFER",
+            "transferred_from": vec!["a"; 500],
+            "aliases": ids(500),
+            "transferred_to": ids(500),
+        }) else {
+            unreachable!()
+        };
+        assert!(WebhookEvent::from_event(&repeated).is_ok());
     }
 
     #[test]
@@ -1045,6 +1156,37 @@ mod tests {
         }
     }
 
+    proptest! {
+        #[test]
+        fn a_list_is_refused_only_past_a_hundred_entries(
+            entitlements in 0_usize..160,
+            previous_owners in 0_usize..160,
+            repeats in 0_usize..40,
+        ) {
+            let ids = |count: usize| (0..count).map(|n| format!("id-{n}")).collect::<Vec<_>>();
+            let mut from = ids(previous_owners);
+            from.extend(ids(repeats.min(previous_owners)));
+            let Value::Object(body) = json!({
+                "type": "TRANSFER",
+                "entitlement_ids": ids(entitlements),
+                "transferred_from": from,
+            }) else {
+                unreachable!()
+            };
+
+            let expected = if entitlements > 100 {
+                Err(InvalidPayload::TooMany { field: "entitlement_ids", most: 100 })
+            } else if previous_owners > 100 {
+                Err(InvalidPayload::TooMany { field: "transferred_from", most: 100 })
+            } else {
+                Ok((entitlements, previous_owners))
+            };
+            let read = WebhookEvent::from_event(&body)
+                .map(|event| (event.entitlement_ids.len(), event.transferred_from.len()));
+            prop_assert_eq!(read, expected);
+        }
+    }
+
     fn type_name() -> impl Strategy<Value = String> {
         prop_oneof![
             4 => prop::sample::select(vec![
@@ -1122,7 +1264,7 @@ mod tests {
                     let grace = grace.filter(|_| grace_periods);
                     let latest = expires.map(|expires| expires.max(grace.unwrap_or(expires)));
                     if name == "TEMPORARY_ENTITLEMENT_GRANT" {
-                        let limit = stamped.unwrap_or(at) + TEMPORARY_GRANT_MS;
+                        let limit = at + TEMPORARY_GRANT_MS;
                         prop_assert_eq!(until, latest.map_or(limit, |latest| latest.min(limit)));
                     } else {
                         prop_assert_eq!(Some(until), latest);

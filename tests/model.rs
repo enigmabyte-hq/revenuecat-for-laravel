@@ -11,7 +11,11 @@ use laravel::db;
 use proptest::prelude::prop;
 use proptest::strategy::{Strategy, ValueTree};
 use proptest::test_runner::{Config, TestRunner};
-use revenuecat_for_laravel::{RevenueCat, WebhookProcessed};
+use revenuecat_for_laravel::{
+    AppUserId, Environment, MAX_EARLY_MS, RevenueCat, Store, Subscriber, SubscriberEntitlement, TEMPORARY_GRANT_MS,
+    WebhookProcessed,
+};
+use serde_json::json;
 
 /// How many random cases each test plays. Raise it with `REVENUECAT_TEST_CASES` for a longer run.
 fn cases() -> u32 {
@@ -144,6 +148,17 @@ async fn nothing_from_another_environment_grants_access_in_production() {
                     "case {case}: {row:?}\nfacts: {facts:#?}"
                 );
             }
+
+            // Forgetting every user deletes every event recorded for one, applied or not, and
+            // leaves the ones about no user.
+            let about_users = facts.iter().filter(|(fact, _)| common::is_about_a_user(fact)).count() as u64;
+            let forgotten = common::forget_everyone(&service).await;
+            let left = db::table("revenuecat_events").count().await.unwrap();
+            assert_eq!(
+                (forgotten, left),
+                (about_users, facts.len() as u64 - about_users),
+                "case {case}: {facts:#?}"
+            );
         }
 
         db::table("revenuecat_events").delete().await.unwrap();
@@ -152,8 +167,8 @@ async fn nothing_from_another_environment_grants_access_in_production() {
     .await;
 }
 
-/// An event is refused when any value is longer than its column, and otherwise stored value for
-/// value, on every database alike. Nothing of a refused event is kept.
+/// An event is refused when any value is longer than its column or holds a NUL character, and
+/// otherwise stored value for value, on every database alike. Nothing of a refused event is kept.
 #[laravel::test]
 async fn an_event_is_stored_whole_or_refused() {
     let app = common::create();
@@ -214,8 +229,9 @@ fn heard() -> Vec<(String, String)> {
 }
 
 /// Whichever deliveries a listener fails on, the entitlements end up the same, and one replay
-/// with the listener working tells it of every applied event exactly once, for the same user. A
-/// second replay has nothing left to tell.
+/// with the listener working, five minutes after the events were applied and no sooner, tells it
+/// of every applied event exactly once, for the same user. A second replay has nothing left to
+/// tell.
 #[laravel::test]
 async fn a_listener_hears_of_every_applied_event_once() {
     let app = common::configure()
@@ -264,6 +280,13 @@ async fn a_listener_hears_of_every_applied_event_once() {
                 failed += usize::from(delivery.is_err());
             }
             LISTENER_FAILS.store(false, Ordering::SeqCst);
+            // A replay leaves an event alone until five minutes after it was applied.
+            for minutes in [0, 4] {
+                common::applied_minutes_ago(minutes).await;
+                let early = service.replay().await.unwrap();
+                assert_eq!((early.notified, early.unnotified), (0, 0), "case {case}");
+            }
+            common::applied_minutes_ago(6).await;
             let replayed = service.replay().await.unwrap();
             let disturbed = (common::snapshot(&service).await, heard());
 
@@ -282,6 +305,210 @@ async fn a_listener_hears_of_every_applied_event_once() {
             assert!(failed > 0, "no listener failed in any case");
         }
         clear().await;
+    })
+    .await;
+}
+
+/// The latest time a timestamp holds, in milliseconds.
+const LATEST: i64 = 253_402_207_200_000;
+
+/// A temporary grant lasts a day from the time it carries, and never more than a day and five
+/// minutes from when it arrived, whatever time and expiry it carries.
+#[laravel::test]
+async fn a_temporary_grant_never_outlasts_a_day_from_its_arrival() {
+    let app = common::create();
+    let mut runner = TestRunner::new(Config::default());
+    let day = TEMPORARY_GRANT_MS;
+    let inputs = (
+        proptest::prop_oneof![
+            2 => (-30 * day..0).prop_map(Some),
+            2 => (0..400 * day).prop_map(Some),
+            1 => (0..day).prop_map(|before| Some(LATEST - before)),
+            1 => proptest::strategy::Just(None),
+        ],
+        proptest::option::of(-2 * day..800 * day),
+    );
+
+    app.scope(async || {
+        let service = app.resolve::<RevenueCat>().await;
+
+        for case in 0..cases() {
+            let (stamp, expires_in) = inputs.new_tree(&mut runner).unwrap().current();
+            db::table("revenuecat_events").delete().await.unwrap();
+            db::table("revenuecat_entitlements").delete().await.unwrap();
+            let before = common::now_ms();
+            // Offsets count from now, except the ones up against the latest time there is.
+            let stamped = stamp.map(|stamp| if stamp > LATEST - day { stamp } else { before + stamp });
+            let expires = expires_in.map(|expires_in| before + expires_in);
+            let event = json!({
+                "id": format!("grant-{case}"),
+                "type": "TEMPORARY_ENTITLEMENT_GRANT",
+                "app_user_id": "1",
+                "product_id": "pro_monthly",
+                "entitlement_ids": ["pro"],
+                "store": "APP_STORE",
+                "expiration_at_ms": expires,
+                "event_timestamp_ms": stamped,
+            });
+
+            let handled = service
+                .handle_webhook(Some(common::AUTHORIZATION), common::body(&event).as_bytes())
+                .await
+                .unwrap_or_else(|error| panic!("case {case}: {error}\n{event}"));
+            let after = common::now_ms();
+
+            assert_eq!(handled.as_str(), "processed", "case {case}: {event}");
+            let stored = service.entitlements(&common::user("1")).await.unwrap();
+            let until = stored[0].expires_at.unwrap().as_millisecond();
+            assert!(until <= after + MAX_EARLY_MS + day, "case {case}: {until}\n{event}");
+            if let Some(expires) = expires {
+                assert!(until <= expires, "case {case}: {until}\n{event}");
+            }
+            if let Some(stamped) = stamped.filter(|&stamped| stamped <= before) {
+                let limit = stamped + day;
+                assert_eq!(
+                    until,
+                    expires.map_or(limit, |expires| expires.min(limit)),
+                    "case {case}: {event}"
+                );
+            }
+        }
+
+        db::table("revenuecat_events").delete().await.unwrap();
+        db::table("revenuecat_entitlements").delete().await.unwrap();
+    })
+    .await;
+}
+
+/// A subscriber stored by hand is stored whole or not at all, whatever times it carries, and the
+/// user's entitlements can be read afterwards either way.
+#[laravel::test]
+async fn a_subscriber_is_stored_whole_or_refused_whatever_its_times() {
+    let app = common::create();
+    let mut runner = TestRunner::new(Config::default());
+    let time = || {
+        proptest::prop_oneof![
+            2 => proptest::strategy::Just(None),
+            3 => (0_i64..4_000_000_000_000).prop_map(Some),
+            1 => proptest::prelude::any::<i64>().prop_map(Some),
+            1 => (-2_i64..=2).prop_map(|off| Some(LATEST + off)),
+            1 => (-2_i64..=2).prop_map(|off| Some(-377_705_023_201_000 + off)),
+        ]
+    };
+    let inputs = (time(), time(), time(), time());
+
+    app.scope(async || {
+        let service = app.resolve::<RevenueCat>().await;
+        let user = common::user("1");
+        let (mut stored, mut refused) = (0, 0);
+
+        for case in 0..cases() {
+            let (purchased, expires, grace, requested) = inputs.new_tree(&mut runner).unwrap().current();
+            db::table("revenuecat_entitlements").delete().await.unwrap();
+            let mut entitlement = SubscriberEntitlement::new("pro");
+            entitlement.product_id = Some("pro_monthly".to_owned());
+            entitlement.store = Some(Store::AppStore);
+            entitlement.environment = Some(Environment::Production);
+            entitlement.purchased_at_ms = purchased;
+            entitlement.expires_at_ms = expires;
+            entitlement.grace_period_expires_at_ms = grace;
+            let mut subscriber = Subscriber::default();
+            subscriber.request_date_ms = requested;
+            subscriber.entitlements.push(entitlement);
+
+            let applied = service.apply_subscriber(&user, &AppUserId::new("1"), &subscriber).await;
+            let read = service
+                .entitlements(&user)
+                .await
+                .unwrap_or_else(|error| panic!("case {case}: {error}\n{subscriber:#?}"));
+
+            let holds = |time: Option<i64>| {
+                time.is_none_or(|millis| laravel::time::Timestamp::from_millisecond(millis).is_ok())
+            };
+            // A request date after now counts from five minutes from now, which always fits.
+            let fits = holds(purchased)
+                && holds(expires)
+                && holds(grace)
+                && requested.is_none_or(|at| holds(Some(at)) || at > 0);
+            match applied {
+                Ok(entitlements) => {
+                    assert!(fits, "case {case}: {subscriber:#?}");
+                    assert_eq!(entitlements, read, "case {case}");
+                    assert_eq!(read.len(), 1, "case {case}");
+                    stored += 1;
+                }
+                Err(error) => {
+                    assert!(!fits, "case {case}: {error}\n{subscriber:#?}");
+                    assert_eq!(read, Vec::new(), "case {case}");
+                    refused += 1;
+                }
+            }
+        }
+
+        if cases() >= 20 {
+            assert!(stored > 0 && refused > 0, "{stored} stored, {refused} refused");
+        }
+        db::table("revenuecat_entitlements").delete().await.unwrap();
+    })
+    .await;
+}
+
+/// Where only production purchases count, a refresh leaves alone every entitlement RevenueCat
+/// lists without saying where it was bought, and turns off the rest that it doesn't list.
+#[laravel::test]
+async fn a_refresh_leaves_alone_what_revenuecat_lists_without_an_environment() {
+    let app = common::configure()
+        .with_envs([("REVENUECAT_ENVIRONMENTS", "PRODUCTION")])
+        .create();
+    let mut runner = TestRunner::new(Config::default());
+    let inputs = (common::steps(), prop::collection::vec(prop::bool::ANY, 2));
+
+    app.scope(async || {
+        let service = app.resolve::<RevenueCat>().await;
+
+        for case in 0..cases() {
+            let ((facts, _), listed) = inputs.new_tree(&mut runner).unwrap().current();
+            db::table("revenuecat_events").delete().await.unwrap();
+            db::table("revenuecat_entitlements").delete().await.unwrap();
+            let base = common::now_ms();
+            for index in 0..facts.len() {
+                common::deliver(&service, base, &facts, index).await.unwrap();
+            }
+            let before = common::snapshot(&service).await;
+
+            let names = ["pro", "ads_free"];
+            let mut subscriber = Subscriber::default();
+            subscriber.request_date_ms = Some(common::now_ms());
+            for (name, _) in names.iter().zip(&listed).filter(|(_, listed)| **listed) {
+                subscriber.entitlements.push(SubscriberEntitlement::new(*name));
+            }
+            for user_id in common::USERS {
+                service
+                    .apply_subscriber(&common::user(user_id), &AppUserId::new(user_id), &subscriber)
+                    .await
+                    .unwrap();
+            }
+
+            let after = common::snapshot(&service).await;
+            assert_eq!(before.len(), after.len(), "case {case}");
+            for (was, is) in before.iter().zip(&after) {
+                let kept = names
+                    .iter()
+                    .zip(&listed)
+                    .any(|(name, listed)| *listed && was.entitlement() == *name);
+                if kept {
+                    assert_eq!(was, is, "case {case}: {facts:#?}");
+                } else {
+                    assert!(
+                        !is.grants_access_at(common::now_ms()),
+                        "case {case}: {is:?}\n{facts:#?}"
+                    );
+                }
+            }
+        }
+
+        db::table("revenuecat_events").delete().await.unwrap();
+        db::table("revenuecat_entitlements").delete().await.unwrap();
     })
     .await;
 }
