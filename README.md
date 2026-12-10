@@ -32,12 +32,14 @@ Requires Rust 1.99 and Laravel for Rust 0.3.
 cargo add revenuecat-for-laravel
 ```
 
-Register the provider in `src/app.rs` and run your migrations:
+Register the provider in `src/app.rs` and run your migrations. The provider takes your `Users`, which say which of your users a RevenueCat customer is. `AppUserIdIsUserId` is the one to use when your app logs in to RevenueCat with your user's id:
 
 ```rust
+use revenuecat_for_laravel::{AppUserIdIsUserId, RevenueCatServiceProvider};
+
 Application::configure()
     .with_providers(|providers| {
-        providers.add(revenuecat_for_laravel::RevenueCatServiceProvider);
+        providers.add(RevenueCatServiceProvider::new(AppUserIdIsUserId));
     })
 ```
 
@@ -52,7 +54,7 @@ REVENUECAT_SECRET_KEY=sk_...
 | Variable | Default | |
 | --- | --- | --- |
 | `REVENUECAT_WEBHOOK_AUTHORIZATION` | none | The header RevenueCat sends, at least 32 characters. Without it every delivery is refused. |
-| `REVENUECAT_ENVIRONMENTS` | `PRODUCTION` in production, else `PRODUCTION,SANDBOX` | The store environments whose purchases grant access. Production follows `APP_ENV`. |
+| `REVENUECAT_ENVIRONMENTS` | `PRODUCTION` in production, else `PRODUCTION,SANDBOX` | The store environments whose purchases grant access. Production follows `APP_ENV`. Any other name stops the application from booting. |
 | `REVENUECAT_WEBHOOK_PATH` | `/revenuecat/webhook` | Inside your `api` route group. |
 | `REVENUECAT_WEBHOOK_ROUTE` | `true` | `false` to serve the webhook from a route of your own with `handle_webhook`. |
 | `REVENUECAT_SECRET_KEY` | none | A secret API key, for `refresh`. |
@@ -60,12 +62,10 @@ REVENUECAT_SECRET_KEY=sk_...
 
 ## Your users
 
-Your app logs in to RevenueCat with an app user id. By default the package takes that id to be your user id, and ignores RevenueCat's anonymous ids. If yours differ, implement `Users` and bind it in `src/app.rs`:
+Your app logs in to RevenueCat with an app user id. `AppUserIdIsUserId` takes that id to be your user id, and ignores RevenueCat's anonymous ids. If yours differ, or you want to check that the user exists, implement `Users` and give the provider yours:
 
 ```rust
-.with_services(|app| {
-    app.singleton_as(|_| async { Ok(Arc::new(ByPublicId) as Arc<dyn Users>) });
-})
+providers.add(RevenueCatServiceProvider::new(ByPublicId));
 ```
 
 Your user ids are `UserId` and RevenueCat's are `AppUserId`, so one can't be passed for the other. Both are stored as text, so integer, UUID and ULID keys all work. An event for someone who isn't one of your users is recorded and answered with 200, and applied if RevenueCat delivers it again once they are.
@@ -100,9 +100,11 @@ revenuecat.entitlements(&user).await?;              // everything stored, with s
 revenuecat.refresh(&user).await?;                   // ask RevenueCat, then store its answer
 ```
 
-A cancelled subscription keeps access until its expiry date. So does a paused one, until RevenueCat sends the `EXPIRATION`, which ends access at once. A refunded purchase that never expires (RevenueCat sends a `CANCELLATION` without an expiry) loses access at once, and gets it back on a `REFUND_REVERSED`. A `TEMPORARY_ENTITLEMENT_GRANT` lasts a day at most, or until an `EXPIRATION` says the store didn't confirm it, and a billing grace period keeps access until it ends. A `TRANSFER` ends what the users it moved purchases away from had under the app user ids it names. The user it moved them to gets them with the next event, or when you refresh them. Other events that aren't about entitlements, such as `TEST` or `EXPERIMENT_ENROLLMENT`, are recorded but unlock nothing.
+A cancelled subscription keeps access until its expiry date. So does a paused one, until RevenueCat sends the `EXPIRATION`, which ends access at once. A `CANCELLATION` whose `cancel_reason` is `CUSTOMER_SUPPORT`, or that has no expiry, ends access at once (RevenueCat sends these for refunds), and a `REFUND_REVERSED` gives it back. Only a one-time purchase (`NON_RENEWING_PURCHASE`) can give access with no end: a subscription event without an expiry is recorded, answered with `incomplete` and left unapplied. A `TEMPORARY_ENTITLEMENT_GRANT` lasts a day at most, or until an `EXPIRATION` says the store didn't confirm it, and a billing grace period keeps access until it ends. A `TRANSFER` ends what the users it moved purchases away from had under the app user ids it names, whether or not the customer it moved them to is one of your users. The user it moved them to gets them with the next event, or when you refresh them. Other events that aren't about entitlements, such as `TEST` or `EXPERIMENT_ENROLLMENT`, are recorded but unlock nothing.
 
-Purchases from a store environment that `REVENUECAT_ENVIRONMENTS` doesn't list are recorded but grant nothing. By default that means sandbox purchases (from TestFlight, say) count everywhere except where `APP_ENV` is `production`.
+Purchases from a store environment that `REVENUECAT_ENVIRONMENTS` doesn't list are recorded but grant nothing. By default that means sandbox purchases (from TestFlight, say) count everywhere except where `APP_ENV` is `production`. A purchase that names no environment counts only where both environments do. RevenueCat's temporary grants name none, and always count.
+
+An event counts from the time RevenueCat gives it. One dated more than five minutes after it arrived counts from five minutes after it arrived.
 
 ## Reacting to purchases
 
@@ -120,7 +122,9 @@ pub async fn welcome_to_pro(event: Event<WebhookProcessed>) -> laravel::Result<(
 
 Listeners run after the event is marked applied, so if one fails, RevenueCat's retry is a duplicate and runs no listener again. Keep listeners to quick steps, and push work that can fail, such as sending an email, onto your queue as a job, which retries it.
 
-When RevenueCat moves purchases between users (`TRANSFER`), refresh the user it moved them to from a listener, so they have access before their next renewal.
+When RevenueCat moves purchases between users (`TRANSFER`), refresh the user it moved them to from a listener, so they have access before their next renewal. When the customer it moved them to isn't one of your users, `user_id` is the first user it moved them away from.
+
+To serve the webhook from a route of your own, `verify` checks the header and reads the body, and `process` applies what it returns. `process` takes only a `Verified` event; `Verified::trusted` wraps one you checked yourself.
 
 `revenuecat:replay` applies recorded events that weren't applied when they arrived: after an upgrade that understands a new webhook format, once customers have signed up, or after you accept another environment. Its events reach listeners with `replayed` set, so you can skip receipts for old purchases.
 
@@ -128,7 +132,7 @@ When RevenueCat moves purchases between users (`TRANSFER`), refresh the user it 
 
 - `revenuecat:refresh {user}` refreshes one user from RevenueCat's REST API.
 - `revenuecat:replay` applies recorded events that haven't been applied yet.
-- `revenuecat:prune --days 90` deletes recorded events applied more than 90 days ago. Each holds the whole webhook body, including subscriber attributes such as email addresses, so schedule it to keep no more than you need.
+- `revenuecat:prune --days 90` deletes recorded events applied more than 90 days ago. Each holds the whole webhook body, including subscriber attributes such as email addresses, so schedule it to keep no more than you need. Events not applied yet are kept for `revenuecat:replay`; add `--unapplied-days 30` to delete those left unapplied for more than 30 days too.
 
 ## License
 

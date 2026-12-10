@@ -83,3 +83,46 @@ async fn the_order_of_deliveries_does_not_matter() {
     })
     .await;
 }
+
+/// Where only production purchases count, no purchase from anywhere else grants access, whatever
+/// the events and their order. A temporary grant names no environment, and lasts a day at most.
+#[laravel::test]
+async fn nothing_from_another_environment_grants_access_in_production() {
+    let app = common::configure()
+        .with_envs([("REVENUECAT_ENVIRONMENTS", "PRODUCTION")])
+        .create();
+    let mut runner = TestRunner::new(Config::default());
+    let inputs = common::facts_from_other_environments();
+
+    app.scope(async || {
+        let service = app.resolve::<RevenueCat>().await;
+
+        for case in 0..cases() {
+            let facts = inputs.new_tree(&mut runner).unwrap().current();
+            db::table("revenuecat_events").delete().await.unwrap();
+            db::table("revenuecat_entitlements").delete().await.unwrap();
+            let base = common::now_ms();
+
+            for (index, (fact, environment)) in facts.iter().enumerate() {
+                common::deliver_from(&service, base, index, fact, *environment)
+                    .await
+                    .unwrap();
+            }
+
+            for row in common::granting(&service).await {
+                assert!(
+                    row.last_event_type() == "TEMPORARY_ENTITLEMENT_GRANT"
+                        && row.environment().is_none()
+                        && row
+                            .expires_at()
+                            .is_some_and(|expires_at| expires_at <= base + 86_400_000),
+                    "case {case}: {row:?}\nfacts: {facts:#?}"
+                );
+            }
+        }
+
+        db::table("revenuecat_events").delete().await.unwrap();
+        db::table("revenuecat_entitlements").delete().await.unwrap();
+    })
+    .await;
+}

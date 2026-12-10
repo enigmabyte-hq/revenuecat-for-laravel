@@ -486,6 +486,64 @@ fn subscriber(base: i64, user: usize, listed: &[(usize, usize, Option<i64>)], at
     }
 }
 
+/// Facts, each with the environment its event names: none, one that isn't accepted, or one that
+/// doesn't exist.
+pub fn facts_from_other_environments() -> impl Strategy<Value = Vec<(Fact, Option<&'static str>)>> {
+    prop::collection::vec(
+        (
+            fact(TYPES.len()),
+            prop::sample::select(vec![None, Some("SANDBOX"), Some("sandbox"), Some("STAGING")]),
+        ),
+        1..12,
+    )
+}
+
+/// Deliver the event made from one fact, as coming from `environment`.
+pub async fn deliver_from(
+    service: &RevenueCat,
+    base: i64,
+    index: usize,
+    fact: &Fact,
+    environment: Option<&str>,
+) -> laravel::Result<Handled> {
+    let Value::Object(mut event) = event_json(base, index, fact) else {
+        unreachable!()
+    };
+    event.insert("environment".to_owned(), json!(environment));
+    let event = WebhookEvent::from_event(&event).map_err(|error| laravel::abort_with(500, error.to_string()))?;
+    service.process(&Verified::trusted(event)).await
+}
+
+/// The users' rows that grant access now.
+pub async fn granting(service: &RevenueCat) -> Vec<Stored> {
+    let mut rows = Vec::new();
+    for user_id in USERS {
+        rows.extend(
+            service
+                .active_entitlements(&user(user_id))
+                .await
+                .unwrap()
+                .iter()
+                .map(Stored::from),
+        );
+    }
+    rows
+}
+
+impl Stored {
+    pub fn last_event_type(&self) -> &str {
+        &self.last_event_type
+    }
+
+    pub fn environment(&self) -> Option<&str> {
+        self.environment.as_deref()
+    }
+
+    pub fn expires_at(&self) -> Option<i64> {
+        self.expires_at
+    }
+}
+
 /// Deliver the event made from one fact.
 pub async fn deliver(service: &RevenueCat, base: i64, facts: &[Fact], index: usize) -> laravel::Result<Handled> {
     let Value::Object(event) = event_json(base, index, &facts[index]) else {
@@ -524,6 +582,14 @@ async fn check_invariants(service: &RevenueCat, delivered: &BTreeSet<String>, ap
     }
     if let Some(row) = rows.iter().find(|row| !USERS.contains(&row.user_id.as_str())) {
         return Err(format!("a row for someone who isn't a user: {row:?}"));
+    }
+    // Only a one-time purchase, or RevenueCat's own list, gives access with no end.
+    let lasting = ["NON_RENEWING_PURCHASE", "REFUND_REVERSED", "SUBSCRIBER_REFRESH"];
+    if let Some(row) = rows
+        .iter()
+        .find(|row| row.active && row.expires_at.is_none() && !lasting.contains(&row.last_event_type.as_str()))
+    {
+        return Err(format!("access with no end from an event that can't give it: {row:?}"));
     }
 
     let now = laravel::now().timestamp().as_millisecond();

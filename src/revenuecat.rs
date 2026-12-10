@@ -1020,7 +1020,11 @@ fn dated(carried: Option<i64>, arrived: i64) -> i64 {
 }
 
 fn days_ago(days: u32) -> i64 {
-    now_ms().saturating_sub(i64::from(days).saturating_mul(86_400_000))
+    days_before(now_ms(), days)
+}
+
+fn days_before(moment: i64, days: u32) -> i64 {
+    moment.saturating_sub(i64::from(days).saturating_mul(86_400_000))
 }
 
 fn now_ms() -> i64 {
@@ -1141,6 +1145,29 @@ mod tests {
         assert_eq!(dated(Some(5_000 + MAX_EARLY_MS), 5_000), 5_000 + MAX_EARLY_MS);
         assert_eq!(dated(Some(5_001 + MAX_EARLY_MS), 5_000), 5_000 + MAX_EARLY_MS);
         assert_eq!(dated(Some(i64::MAX), i64::MAX), i64::MAX);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn a_date_is_the_one_carried_unless_it_is_long_after_arrival(carried: Option<i64>, arrived: i64) {
+            let at = dated(carried, arrived);
+            let latest = arrived.saturating_add(MAX_EARLY_MS);
+
+            proptest::prop_assert!(at <= latest);
+            match carried {
+                Some(carried) if carried <= latest => proptest::prop_assert_eq!(at, carried),
+                Some(_) => proptest::prop_assert_eq!(at, latest),
+                None => proptest::prop_assert_eq!(at, arrived),
+            }
+        }
+
+        #[test]
+        fn days_before_a_moment_is_that_many_days_earlier(moment in 0_i64..4_000_000_000_000, days: u32) {
+            let before = days_before(moment, days);
+
+            proptest::prop_assert_eq!(moment - before, i64::from(days) * 86_400_000);
+            proptest::prop_assert_eq!(days_before(i64::MIN, days), i64::MIN);
+        }
     }
 
     #[test]

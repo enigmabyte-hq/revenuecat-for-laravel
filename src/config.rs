@@ -298,6 +298,45 @@ mod tests {
         assert!(config(false).accepts_environment(Some("PRODUCTION")));
     }
 
+    proptest::proptest! {
+        #[test]
+        fn the_setting_accepts_exactly_the_environments_it_names(
+            names in proptest::collection::vec(
+                proptest::sample::select(vec!["PRODUCTION", "production", " Sandbox ", "SANDBOX", "STAGING", "PROD", ""]),
+                0..5,
+            ),
+        ) {
+            let config = RevenueCatConfig {
+                environments: Some(names.join(",")),
+                ..RevenueCatConfig::default()
+            };
+            let named = |environment: Environment| {
+                names.iter().any(|name| name.trim().eq_ignore_ascii_case(environment.as_str()))
+            };
+            let blank = names.iter().all(|name| name.is_empty());
+            // An empty setting is the default.
+            let production = named(Environment::Production) || names.is_empty() || (blank && names.len() == 1);
+            let sandbox = named(Environment::Sandbox);
+            let unknown = names.iter().any(|name| !name.is_empty() && Environment::from_name(name).is_none());
+
+            proptest::prop_assert_eq!(config.accepts_environment(Some("PRODUCTION")), production);
+            proptest::prop_assert_eq!(config.accepts_environment(Some("sandbox")), sandbox);
+            proptest::prop_assert!(!config.accepts_environment(Some("STAGING")));
+            proptest::prop_assert!(!config.accepts_environment(Some("PROD")));
+            proptest::prop_assert!(config.accepts_environment(None));
+            proptest::prop_assert_eq!(config.accepts_unnamed_environment(), production && sandbox);
+            match config.environments() {
+                Ok(environments) => {
+                    proptest::prop_assert!(!unknown);
+                    proptest::prop_assert_eq!(environments.contains(&Environment::Production), production);
+                    proptest::prop_assert_eq!(environments.contains(&Environment::Sandbox), sandbox);
+                    proptest::prop_assert!(!environments.is_empty());
+                }
+                Err(_) => proptest::prop_assert!(unknown || !(production || sandbox)),
+            }
+        }
+    }
+
     #[test]
     fn blank_values_count_as_unset() {
         let config = RevenueCatConfig {

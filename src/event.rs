@@ -882,6 +882,104 @@ mod tests {
         }
     }
 
+    fn type_name() -> impl Strategy<Value = String> {
+        prop_oneof![
+            4 => prop::sample::select(vec![
+                "INITIAL_PURCHASE",
+                "RENEWAL",
+                "PRODUCT_CHANGE",
+                "CANCELLATION",
+                "UNCANCELLATION",
+                "NON_RENEWING_PURCHASE",
+                "SUBSCRIPTION_PAUSED",
+                "EXPIRATION",
+                "BILLING_ISSUE",
+                "SUBSCRIPTION_EXTENDED",
+                "TEMPORARY_ENTITLEMENT_GRANT",
+                "REFUND_REVERSED",
+                "TRANSFER",
+                "TEST",
+            ])
+            .prop_map(str::to_owned),
+            1 => "[A-Z_]{1,12}",
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn a_type_keeps_its_name(name in type_name()) {
+            let event_type = EventType::from_name(&name);
+
+            prop_assert_eq!(event_type.as_str(), name.as_str());
+            prop_assert_eq!(EventType::from_name(event_type.as_str()), event_type);
+        }
+
+        #[test]
+        fn access_follows_the_type_the_expiry_and_the_reason(
+            name in type_name(),
+            expires in proptest::option::of(0_i64..4_000_000_000_000),
+            grace in proptest::option::of(0_i64..4_000_000_000_000),
+            reason in proptest::option::of(prop::sample::select(vec!["UNSUBSCRIBE", "BILLING_ERROR", "CUSTOMER_SUPPORT"])),
+            stamped in proptest::option::of(0_i64..4_000_000_000_000),
+            at in 0_i64..4_000_000_000_000,
+        ) {
+            let event = event(json!({
+                "type": name,
+                "expiration_at_ms": expires,
+                "grace_period_expiration_at_ms": grace,
+                "cancel_reason": reason,
+                "event_timestamp_ms": stamped,
+            }));
+            let access = event.access(at);
+            let one_time = matches!(name.as_str(), "NON_RENEWING_PURCHASE" | "REFUND_REVERSED");
+
+            // Access never ends only for a one-time purchase without an expiry.
+            prop_assert_eq!(access == Ok(Some(Access::Forever)), one_time && expires.is_none());
+            // Only an event about entitlements gives any access, or is missing something.
+            prop_assert_eq!(access == Ok(None), !event.changes_entitlements());
+            if access == Err(Incomplete) {
+                prop_assert!(expires.is_none() && event.changes_entitlements());
+            }
+            prop_assert_eq!(event.ends_access(), matches!(access, Ok(Some(Access::Ended { .. }))));
+            if name == "EXPIRATION" || (name == "CANCELLATION" && (reason == Some("CUSTOMER_SUPPORT") || expires.is_none())) {
+                prop_assert!(event.ends_access());
+            }
+            match access {
+                Ok(Some(Access::Until(until))) => {
+                    // Never past the later of the expiry and the grace period, and a temporary
+                    // grant never past a day.
+                    let latest = expires.map(|expires| expires.max(grace.unwrap_or(expires)));
+                    if name == "TEMPORARY_ENTITLEMENT_GRANT" {
+                        let limit = stamped.unwrap_or(at) + TEMPORARY_GRANT_MS;
+                        prop_assert_eq!(until, latest.map_or(limit, |latest| latest.min(limit)));
+                    } else {
+                        prop_assert_eq!(Some(until), latest);
+                    }
+                    prop_assert!(Access::Until(until).is_active());
+                    prop_assert_eq!(Access::Until(until).expires_at(), Some(until));
+                }
+                Ok(Some(ended @ Access::Ended { expired_at })) => {
+                    prop_assert!(!ended.is_active());
+                    prop_assert_eq!(ended.expires_at(), expired_at);
+                }
+                Ok(Some(Access::Forever)) => {
+                    prop_assert!(Access::Forever.is_active());
+                    prop_assert_eq!(Access::Forever.expires_at(), None);
+                }
+                Ok(None) | Err(Incomplete) => {}
+            }
+        }
+
+        #[test]
+        fn every_time_read_is_one_a_timestamp_can_hold(whole: i64, fraction: f64, as_fraction: bool) {
+            let value = if as_fraction { json!(fraction) } else { json!(whole) };
+
+            if let Some(read) = millis(Some(&value)) {
+                prop_assert!(Timestamp::from_millisecond(read).is_ok());
+            }
+        }
+    }
+
     fn arbitrary_json(depth: u32) -> impl Strategy<Value = Value> {
         let leaf = prop_oneof![
             Just(Value::Null),
