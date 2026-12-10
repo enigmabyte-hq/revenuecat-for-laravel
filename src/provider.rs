@@ -3,13 +3,10 @@
 use std::sync::Arc;
 
 use laravel::config::{Config, Env};
-use laravel::console::{Console, command};
-use laravel::container::{Container, Inject, Registrar};
+use laravel::container::{Container, Registrar};
 use laravel::foundation::ServiceProvider;
-use laravel::prelude::*;
 
 use crate::config::RevenueCatConfig;
-use crate::ids::UserId;
 use crate::revenuecat::RevenueCat;
 use crate::users::Users;
 
@@ -78,17 +75,25 @@ impl ServiceProvider for RevenueCatServiceProvider {
             Ok(RevenueCat::with_shared_users(config, users))
         });
 
+        if app.config().section::<RevenueCatConfig>().prune {
+            app.schedule().command("revenuecat:prune").daily();
+        }
+
         let config = app.config().section::<RevenueCatConfig>();
         if config.webhook_route {
             let path = config.webhook_path.trim().to_owned();
             app.routing().api(move |route| {
-                route.post(&path, webhook);
+                route.post(&path, crate::handlers::webhook);
             });
         }
     }
 
     fn boot(&self, app: &Container) -> impl Future<Output = laravel::Result<()>> + Send {
-        let problem = app.config().section::<RevenueCatConfig>().problem();
+        let config = app.config().section::<RevenueCatConfig>();
+        let production = app.config().app.env.is_production();
+        let problem = config
+            .problem()
+            .or_else(|| production.then(|| config.problem_in_production()).flatten());
 
         async move {
             match problem {
@@ -97,86 +102,4 @@ impl ServiceProvider for RevenueCatServiceProvider {
             }
         }
     }
-}
-
-/// `POST` from RevenueCat: checks the `Authorization` header, then records and applies the event.
-/// Answers `{"status": "..."}` with 401, 400 or 200, as [`Handled::status`](crate::Handled::status)
-/// says.
-pub async fn webhook(revenuecat: Inject<RevenueCat>, request: Request) -> laravel::Result<Response> {
-    let body = request.content().cloned().unwrap_or_default();
-    let handled = revenuecat
-        .handle_webhook(request.header("authorization"), &body)
-        .await?;
-    let status = StatusCode::from_u16(handled.status()).unwrap_or(StatusCode::OK);
-
-    Ok((status, Json(serde_json::json!({ "status": handled.as_str() }))).into_response())
-}
-
-/// Refresh a user's entitlements from RevenueCat's REST API.
-#[command("revenuecat:refresh")]
-pub async fn refresh(
-    console: &mut Console,
-    revenuecat: Inject<RevenueCat>,
-    /// Your user id.
-    user: String,
-) -> laravel::Result<()> {
-    let entitlements = revenuecat.refresh(&UserId::new(user.as_str())).await?;
-    let active = entitlements
-        .iter()
-        .filter(|entitlement| entitlement.is_active())
-        .count();
-
-    console.info(format!(
-        "Refreshed {} entitlements for user {user}, {active} active.",
-        entitlements.len()
-    ));
-
-    Ok(())
-}
-
-/// Apply recorded webhook events that haven't been applied yet: after an upgrade that
-/// understands a new webhook format, or once customers who weren't users have signed up.
-#[command("revenuecat:replay")]
-pub async fn replay(console: &mut Console, revenuecat: Inject<RevenueCat>) -> laravel::Result<()> {
-    let replayed = revenuecat.replay().await?;
-
-    console.info(format!(
-        "Applied {} events. Still unapplied: {} for unknown customers, {} from other environments, {} in an unsupported format, {} without an expiry, {} unreadable.",
-        replayed.processed,
-        replayed.ignored,
-        replayed.other_environment,
-        replayed.unsupported,
-        replayed.incomplete,
-        replayed.unreadable
-    ));
-
-    Ok(())
-}
-
-/// Delete recorded webhook events applied more than `--days` days ago. Events not applied yet are
-/// kept for `revenuecat:replay`, unless `--unapplied-days` says how long to keep those.
-#[command("revenuecat:prune")]
-pub async fn prune(
-    console: &mut Console,
-    revenuecat: Inject<RevenueCat>,
-    /// Keep events applied within this many days.
-    #[arg(long, default_value_t = 90)]
-    days: u32,
-    /// Also delete events left unapplied for more than this many days.
-    #[arg(long)]
-    unapplied_days: Option<u32>,
-) -> laravel::Result<()> {
-    let deleted = revenuecat.prune(days).await?;
-    console.info(format!(
-        "Deleted {deleted} webhook events applied more than {days} days ago."
-    ));
-
-    if let Some(days) = unapplied_days {
-        let deleted = revenuecat.prune_unapplied(days).await?;
-        console.info(format!(
-            "Deleted {deleted} webhook events left unapplied for more than {days} days."
-        ));
-    }
-
-    Ok(())
 }

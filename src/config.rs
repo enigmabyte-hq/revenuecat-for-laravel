@@ -4,17 +4,27 @@ use std::fmt;
 
 use laravel::config::Section;
 
+use crate::names::Environment;
+
 /// Settings for the package, read from the environment.
 ///
 /// Override any of them in `src/app.rs` with `config.section_mut::<RevenueCatConfig>()`.
 #[non_exhaustive]
 #[derive(Clone, PartialEq, Eq, Section)]
+// Each is a setting of its own, read from its own environment variable.
+#[allow(clippy::struct_excessive_bools)]
 pub struct RevenueCatConfig {
     /// The exact `Authorization` header value you entered in RevenueCat's webhook settings, at
     /// least [`MIN_WEBHOOK_AUTHORIZATION`](Self::MIN_WEBHOOK_AUTHORIZATION) characters long. Without
     /// it, every webhook delivery is refused. A shorter one stops the application from booting.
     #[env("REVENUECAT_WEBHOOK_AUTHORIZATION")]
     pub webhook_authorization: Option<String>,
+
+    /// The value the header had before you changed it, accepted as well. Set it while you rotate
+    /// the header, so deliveries are accepted whichever value RevenueCat is sending, and unset it
+    /// afterwards. The same length rule applies.
+    #[env("REVENUECAT_WEBHOOK_AUTHORIZATION_PREVIOUS")]
+    pub webhook_authorization_previous: Option<String>,
 
     /// Whether to serve the webhook route. Turn it off to call
     /// [`RevenueCat::handle_webhook`](crate::RevenueCat::handle_webhook) from a route of your own.
@@ -32,7 +42,9 @@ pub struct RevenueCatConfig {
     pub secret_key: Option<String>,
 
     /// Where RevenueCat's REST API lives, without a version or a trailing slash. Change it only
-    /// to go through a proxy. The package chooses the API version itself.
+    /// to go through a proxy. The package chooses the API version itself. It must begin with
+    /// `https://`, or with `http://` where `APP_ENV` isn't `production`; anything else stops the
+    /// application from booting.
     #[env("REVENUECAT_API_URL", default = "https://api.revenuecat.com")]
     pub api_url: String,
 
@@ -45,7 +57,8 @@ pub struct RevenueCatConfig {
     /// `SANDBOX`, or both. Events from any other environment are recorded but not applied, so
     /// `revenuecat:replay` can apply them if you change this later. Unset, the provider chooses
     /// `PRODUCTION` when `APP_ENV` is `production`, and both everywhere else; a service built with
-    /// [`RevenueCat::new`](crate::RevenueCat::new) accepts only `PRODUCTION`.
+    /// [`RevenueCat::new`](crate::RevenueCat::new) accepts only `PRODUCTION`. A setting that
+    /// can't be read accepts nothing.
     #[env("REVENUECAT_ENVIRONMENTS")]
     pub environments: Option<String>,
 
@@ -54,42 +67,20 @@ pub struct RevenueCatConfig {
     #[env("REVENUECAT_GRACE_PERIODS", default = true)]
     pub grace_periods: bool,
 
+    /// Whether recorded events keep the `subscriber_attributes` RevenueCat sends with them, which
+    /// can hold email addresses, phone numbers and device ids. Listeners get them with the
+    /// delivery either way; an event `revenuecat:replay` applies later has them only when kept.
+    #[env("REVENUECAT_KEEP_SUBSCRIBER_ATTRIBUTES", default = false)]
+    pub keep_subscriber_attributes: bool,
+
+    /// Whether the provider schedules `revenuecat:prune` daily.
+    #[env("REVENUECAT_PRUNE", default = true)]
+    pub prune: bool,
+
     /// How many times to try a webhook or refresh when the database picks it as a deadlock
     /// victim, or (MariaDB 11.6 and later) a row it waited for changed under it.
     #[env("REVENUECAT_TRANSACTION_ATTEMPTS", default = 5)]
     pub transaction_attempts: u32,
-}
-
-/// A store environment purchases are made in.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Environment {
-    /// Real purchases.
-    Production,
-    /// Test purchases: the stores' sandboxes, `TestFlight`, RevenueCat's test store.
-    Sandbox,
-}
-
-impl Environment {
-    /// Every environment.
-    pub const ALL: [Self; 2] = [Self::Production, Self::Sandbox];
-
-    /// The environment RevenueCat calls by this name, in any case.
-    #[must_use]
-    pub fn from_name(name: &str) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|environment| environment.as_str().eq_ignore_ascii_case(name.trim()))
-    }
-
-    /// The environment's name, as RevenueCat writes it.
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Production => "PRODUCTION",
-            Self::Sandbox => "SANDBOX",
-        }
-    }
 }
 
 impl RevenueCatConfig {
@@ -105,6 +96,28 @@ impl RevenueCatConfig {
         present(self.webhook_authorization.as_deref()).is_some() && self.webhook_authorization().is_none()
     }
 
+    fn webhook_authorization_previous(&self) -> Option<&str> {
+        present(self.webhook_authorization_previous.as_deref())
+            .filter(|value| value.chars().count() >= Self::MIN_WEBHOOK_AUTHORIZATION)
+    }
+
+    /// Every header value a delivery may carry: the current one, and the previous one while it
+    /// is set.
+    pub(crate) fn webhook_authorizations(&self) -> impl Iterator<Item = &str> {
+        self.webhook_authorization()
+            .into_iter()
+            .chain(self.webhook_authorization_previous())
+    }
+
+    /// The API URL's scheme, in lower case, when it is one the package uses.
+    fn api_scheme(&self) -> Option<&'static str> {
+        let url = self.api_url.trim().to_ascii_lowercase();
+
+        ["https", "http"]
+            .into_iter()
+            .find(|scheme| url.strip_prefix(scheme).is_some_and(|rest| rest.starts_with("://")))
+    }
+
     /// The environments accepted when `REVENUECAT_ENVIRONMENTS` isn't set, for an application
     /// running in production or not.
     pub(crate) fn default_environments(production: bool) -> &'static str {
@@ -117,9 +130,12 @@ impl RevenueCatConfig {
         let setting = present(self.environments.as_deref()).unwrap_or("PRODUCTION");
         let mut environments = Vec::new();
         for name in setting.split(',').map(str::trim).filter(|name| !name.is_empty()) {
-            let environment = Environment::from_name(name).ok_or_else(|| {
-                format!("REVENUECAT_ENVIRONMENTS names `{name}`, which is not PRODUCTION or SANDBOX.")
-            })?;
+            let environment = Environment::from_name(name);
+            if matches!(environment, Environment::Other(_)) {
+                return Err(format!(
+                    "REVENUECAT_ENVIRONMENTS names `{name}`, which is not PRODUCTION or SANDBOX."
+                ));
+            }
             if !environments.contains(&environment) {
                 environments.push(environment);
             }
@@ -131,31 +147,6 @@ impl RevenueCatConfig {
         Ok(environments)
     }
 
-    /// Whether purchases in this store environment grant access. One that isn't given is
-    /// accepted here; [`accepts_unnamed_environment`](Self::accepts_unnamed_environment) says
-    /// whether a purchase without one may grant access.
-    #[must_use]
-    pub fn accepts_environment(&self, environment: Option<&str>) -> bool {
-        environment.is_none_or(|environment| {
-            Environment::from_name(environment).is_some_and(|environment| self.accepts(environment))
-        })
-    }
-
-    /// Whether a purchase that doesn't say which environment it is from grants access: only when
-    /// every environment does.
-    #[must_use]
-    pub fn accepts_unnamed_environment(&self) -> bool {
-        Environment::ALL.iter().all(|&environment| self.accepts(environment))
-    }
-
-    fn accepts(&self, environment: Environment) -> bool {
-        present(self.environments.as_deref())
-            .unwrap_or("PRODUCTION")
-            .split(',')
-            .filter_map(Environment::from_name)
-            .any(|accepted| accepted == environment)
-    }
-
     /// What is wrong with the settings, if anything: a short webhook authorization, an
     /// environment that doesn't exist, or a default entitlement too long to store.
     pub(crate) fn problem(&self) -> Option<String> {
@@ -165,8 +156,19 @@ impl RevenueCatConfig {
                 Self::MIN_WEBHOOK_AUTHORIZATION
             ));
         }
+        if present(self.webhook_authorization_previous.as_deref()).is_some()
+            && self.webhook_authorization_previous().is_none()
+        {
+            return Some(format!(
+                "REVENUECAT_WEBHOOK_AUTHORIZATION_PREVIOUS must be at least {} characters, or unset.",
+                Self::MIN_WEBHOOK_AUTHORIZATION
+            ));
+        }
         if let Err(problem) = self.environments() {
             return Some(problem);
+        }
+        if self.api_scheme().is_none() {
+            return Some("REVENUECAT_API_URL must begin with https:// (or http:// outside production).".to_owned());
         }
         if self
             .default_entitlement()
@@ -181,12 +183,53 @@ impl RevenueCatConfig {
         None
     }
 
+    /// What is wrong with the settings for an application in production, beyond
+    /// [`problem`](Self::problem): no webhook authorization while the route is served, or an API
+    /// URL that isn't `https://`.
+    pub(crate) fn problem_in_production(&self) -> Option<String> {
+        if self.webhook_route && self.webhook_authorization().is_none() {
+            return Some(
+                "REVENUECAT_WEBHOOK_AUTHORIZATION is not set, so every webhook delivery would be refused. Set it, or set REVENUECAT_WEBHOOK_ROUTE=false to serve no webhook."
+                    .to_owned(),
+            );
+        }
+        if self.api_scheme() != Some("https") {
+            return Some("REVENUECAT_API_URL must begin with https:// in production.".to_owned());
+        }
+
+        None
+    }
+
     pub(crate) fn secret_key(&self) -> Option<&str> {
         present(self.secret_key.as_deref())
     }
 
     pub(crate) fn default_entitlement(&self) -> Option<&str> {
         present(self.default_entitlement.as_deref())
+    }
+}
+
+/// The store environments whose purchases grant access, read from the settings once.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Accepted(Vec<Environment>);
+
+impl Accepted {
+    /// The environments these settings accept, or none when the setting can't be read.
+    pub(crate) fn by(config: &RevenueCatConfig) -> Self {
+        Self(config.environments().unwrap_or_default())
+    }
+
+    /// Whether purchases in this store environment grant access. One that isn't given is
+    /// accepted here; [`unnamed`](Self::unnamed) says whether a purchase without one may grant
+    /// access.
+    pub(crate) fn environment(&self, environment: Option<&Environment>) -> bool {
+        environment.is_none_or(|environment| self.0.contains(environment))
+    }
+
+    /// Whether a purchase that doesn't say which environment it is from grants access: only when
+    /// every environment does.
+    pub(crate) fn unnamed(&self) -> bool {
+        Environment::ALL.iter().all(|environment| self.0.contains(environment))
     }
 }
 
@@ -200,6 +243,10 @@ impl fmt::Debug for RevenueCatConfig {
 
         f.debug_struct("RevenueCatConfig")
             .field("webhook_authorization", &redacted(&self.webhook_authorization))
+            .field(
+                "webhook_authorization_previous",
+                &redacted(&self.webhook_authorization_previous),
+            )
             .field("webhook_route", &self.webhook_route)
             .field("webhook_path", &self.webhook_path)
             .field("secret_key", &redacted(&self.secret_key))
@@ -207,6 +254,8 @@ impl fmt::Debug for RevenueCatConfig {
             .field("default_entitlement", &self.default_entitlement)
             .field("environments", &self.environments)
             .field("grace_periods", &self.grace_periods)
+            .field("keep_subscriber_attributes", &self.keep_subscriber_attributes)
+            .field("prune", &self.prune)
             .field("transaction_attempts", &self.transaction_attempts)
             .finish()
     }
@@ -215,6 +264,10 @@ impl fmt::Debug for RevenueCatConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn accepted(config: &RevenueCatConfig) -> Accepted {
+        Accepted::by(config)
+    }
 
     #[test]
     fn debug_output_hides_the_secrets() {
@@ -261,19 +314,22 @@ mod tests {
             ..RevenueCatConfig::default()
         };
 
-        assert!(production.accepts_environment(Some("PRODUCTION")));
-        assert!(!production.accepts_environment(Some("SANDBOX")));
-        assert!(production.accepts_environment(None));
-        assert!(both.accepts_environment(Some("SANDBOX")));
-        assert!(!both.accepts_environment(Some("STAGING")));
+        assert!(accepted(&production).environment(Some(&Environment::from_name("PRODUCTION"))));
+        assert!(!accepted(&production).environment(Some(&Environment::from_name("SANDBOX"))));
+        assert!(accepted(&production).environment(None));
+        assert!(accepted(&both).environment(Some(&Environment::from_name("SANDBOX"))));
+        assert!(!accepted(&both).environment(Some(&Environment::from_name("STAGING"))));
     }
 
     #[test]
     fn environments_are_read_by_name_in_any_case() {
-        assert_eq!(Environment::from_name(" production "), Some(Environment::Production));
-        assert_eq!(Environment::from_name("Sandbox"), Some(Environment::Sandbox));
-        assert_eq!(Environment::from_name("STAGING"), None);
-        assert_eq!(Environment::from_name(""), None);
+        assert_eq!(Environment::from_name(" production "), Environment::Production);
+        assert_eq!(Environment::from_name("Sandbox"), Environment::Sandbox);
+        assert_eq!(
+            Environment::from_name("STAGING"),
+            Environment::Other("STAGING".to_owned())
+        );
+        assert_eq!(Environment::from_name(""), Environment::Other(String::new()));
         assert_eq!(Environment::Production.as_str(), "PRODUCTION");
         assert_eq!(Environment::Sandbox.as_str(), "SANDBOX");
     }
@@ -307,15 +363,16 @@ mod tests {
             ..RevenueCatConfig::default()
         };
 
-        assert!(!RevenueCatConfig::default().accepts_unnamed_environment());
-        assert!(!with("PRODUCTION").accepts_unnamed_environment());
-        assert!(!with("SANDBOX").accepts_unnamed_environment());
-        assert!(with("SANDBOX,production").accepts_unnamed_environment());
-        assert!(!with("PRODUCTION,STAGING").accepts_unnamed_environment());
-        assert!(with("PRODUCTION,STAGING").accepts_environment(Some("production")));
-        assert!(!with("PRODUCTION,STAGING").accepts_environment(Some("STAGING")));
-        assert!(with("SANDBOX").accepts_environment(Some("SANDBOX")));
-        assert!(!with("SANDBOX").accepts_environment(Some("PRODUCTION")));
+        assert!(!accepted(&RevenueCatConfig::default()).unnamed());
+        assert!(!accepted(&with("PRODUCTION")).unnamed());
+        assert!(!accepted(&with("SANDBOX")).unnamed());
+        assert!(accepted(&with("SANDBOX,production")).unnamed());
+        assert!(!accepted(&with("PRODUCTION,STAGING")).unnamed());
+        // A setting that can't be read accepts nothing.
+        assert!(!accepted(&with("PRODUCTION,STAGING")).environment(Some(&Environment::from_name("production"))));
+        assert!(!accepted(&with("PRODUCTION,STAGING")).environment(Some(&Environment::from_name("STAGING"))));
+        assert!(accepted(&with("SANDBOX")).environment(Some(&Environment::from_name("SANDBOX"))));
+        assert!(!accepted(&with("SANDBOX")).environment(Some(&Environment::from_name("PRODUCTION"))));
     }
 
     #[test]
@@ -325,9 +382,9 @@ mod tests {
             ..RevenueCatConfig::default()
         };
 
-        assert!(!config(true).accepts_environment(Some("SANDBOX")));
-        assert!(config(false).accepts_environment(Some("SANDBOX")));
-        assert!(config(false).accepts_environment(Some("PRODUCTION")));
+        assert!(!accepted(&config(true)).environment(Some(&Environment::from_name("SANDBOX"))));
+        assert!(accepted(&config(false)).environment(Some(&Environment::from_name("SANDBOX"))));
+        assert!(accepted(&config(false)).environment(Some(&Environment::from_name("PRODUCTION"))));
     }
 
     proptest::proptest! {
@@ -342,21 +399,30 @@ mod tests {
                 environments: Some(names.join(",")),
                 ..RevenueCatConfig::default()
             };
-            let named = |environment: Environment| {
+            let named = |environment: &Environment| {
                 names.iter().any(|name| name.trim().eq_ignore_ascii_case(environment.as_str()))
             };
             let blank = names.iter().all(|name| name.is_empty());
             // An empty setting is the default.
-            let production = named(Environment::Production) || names.is_empty() || (blank && names.len() == 1);
-            let sandbox = named(Environment::Sandbox);
-            let unknown = names.iter().any(|name| !name.is_empty() && Environment::from_name(name).is_none());
+            let production = named(&Environment::Production) || names.is_empty() || (blank && names.len() == 1);
+            let sandbox = named(&Environment::Sandbox);
+            let unknown = names
+                .iter()
+                .any(|name| !name.is_empty() && matches!(Environment::from_name(name), Environment::Other(_)));
 
-            proptest::prop_assert_eq!(config.accepts_environment(Some("PRODUCTION")), production);
-            proptest::prop_assert_eq!(config.accepts_environment(Some("sandbox")), sandbox);
-            proptest::prop_assert!(!config.accepts_environment(Some("STAGING")));
-            proptest::prop_assert!(!config.accepts_environment(Some("PROD")));
-            proptest::prop_assert!(config.accepts_environment(None));
-            proptest::prop_assert_eq!(config.accepts_unnamed_environment(), production && sandbox);
+            let readable = config.environments().is_ok();
+            proptest::prop_assert_eq!(
+                accepted(&config).environment(Some(&Environment::from_name("PRODUCTION"))),
+                production && readable
+            );
+            proptest::prop_assert_eq!(
+                accepted(&config).environment(Some(&Environment::from_name("sandbox"))),
+                sandbox && readable
+            );
+            proptest::prop_assert!(!accepted(&config).environment(Some(&Environment::from_name("STAGING"))));
+            proptest::prop_assert!(!accepted(&config).environment(Some(&Environment::from_name("PROD"))));
+            proptest::prop_assert!(accepted(&config).environment(None));
+            proptest::prop_assert_eq!(accepted(&config).unnamed(), production && sandbox && readable);
             match config.environments() {
                 Ok(environments) => {
                     proptest::prop_assert!(!unknown);
@@ -393,6 +459,74 @@ mod tests {
             with(|config| config.default_entitlement = Some("d".repeat(256))).as_deref(),
             Some("REVENUECAT_DEFAULT_ENTITLEMENT is longer than 255 characters.")
         );
+    }
+
+    #[test]
+    fn a_previous_authorization_must_be_as_long_as_the_current_one() {
+        let with = |previous: &str| RevenueCatConfig {
+            webhook_authorization: Some("x".repeat(32)),
+            webhook_authorization_previous: Some(previous.to_owned()),
+            ..RevenueCatConfig::default()
+        };
+
+        assert_eq!(with(&"y".repeat(32)).problem(), None);
+        assert_eq!(with("  ").problem(), None);
+        let problem = with(&"y".repeat(31)).problem().unwrap();
+        assert!(
+            problem.contains("REVENUECAT_WEBHOOK_AUTHORIZATION_PREVIOUS"),
+            "{problem}"
+        );
+        assert_eq!(with(&"y".repeat(31)).webhook_authorizations().count(), 1);
+        assert_eq!(with(&"y".repeat(32)).webhook_authorizations().count(), 2);
+        assert_eq!(with(" ").webhook_authorizations().count(), 1);
+    }
+
+    #[test]
+    fn the_api_url_must_be_a_web_address_and_https_in_production() {
+        let with = |url: &str| RevenueCatConfig {
+            webhook_authorization: Some("x".repeat(32)),
+            api_url: url.to_owned(),
+            ..RevenueCatConfig::default()
+        };
+
+        for url in ["https://api.revenuecat.com", " HTTPS://proxy.example/rc/ "] {
+            assert_eq!(with(url).problem(), None, "{url}");
+            assert_eq!(with(url).problem_in_production(), None, "{url}");
+        }
+        for url in ["http://localhost:8080", "http://proxy.internal"] {
+            assert_eq!(with(url).problem(), None, "{url}");
+            let problem = with(url).problem_in_production().unwrap();
+            assert!(problem.contains("REVENUECAT_API_URL"), "{problem}");
+        }
+        for url in [
+            "",
+            "api.revenuecat.com",
+            "ftp://api.revenuecat.com",
+            "https//api.revenuecat.com",
+        ] {
+            let problem = with(url).problem().unwrap();
+            assert!(problem.contains("REVENUECAT_API_URL"), "{url}: {problem}");
+        }
+    }
+
+    #[test]
+    fn production_needs_a_webhook_authorization_while_the_route_is_served() {
+        let unset = RevenueCatConfig::default();
+        let route_off = RevenueCatConfig {
+            webhook_route: false,
+            ..RevenueCatConfig::default()
+        };
+        let set = RevenueCatConfig {
+            webhook_authorization: Some("x".repeat(32)),
+            ..RevenueCatConfig::default()
+        };
+
+        assert_eq!(unset.problem(), None);
+        let problem = unset.problem_in_production().unwrap();
+        assert!(problem.contains("REVENUECAT_WEBHOOK_AUTHORIZATION"), "{problem}");
+        assert!(problem.contains("REVENUECAT_WEBHOOK_ROUTE"), "{problem}");
+        assert_eq!(route_off.problem_in_production(), None);
+        assert_eq!(set.problem_in_production(), None);
     }
 
     #[test]

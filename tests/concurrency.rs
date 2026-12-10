@@ -10,8 +10,8 @@
 use laravel::db;
 use laravel::testing::prelude::*;
 use revenuecat_for_laravel::{
-    AppUserId, AppUserIdIsUserId, Handled, RevenueCat, RevenueCatServiceProvider, Subscriber, SubscriberEntitlement,
-    UserId, Verified, WebhookEvent,
+    AppUserId, AppUserIdIsUserId, Handled, RevenueCat, RevenueCatServiceProvider, Store, Subscriber,
+    SubscriberEntitlement, UserId, Verified, WebhookEvent,
 };
 use serde_json::{Value, json};
 
@@ -142,10 +142,10 @@ async fn racing_deliveries_apply_each_event_once_and_the_newest_wins() {
                     Some(newest.id.as_str()),
                     "round {round}"
                 );
-                assert_eq!(stored.active, !newest.ends_access(), "round {round}");
+                assert_eq!(stored.active, newest.event_type != "EXPIRATION", "round {round}");
                 assert_eq!(
                     stored.expires_at.map(laravel::time::Timestamp::as_millisecond),
-                    newest.expires_at_ms()
+                    newest.expiration_at_ms
                 );
             }
 
@@ -153,21 +153,17 @@ async fn racing_deliveries_apply_each_event_once_and_the_newest_wins() {
             let user = format!("refresh-{round}");
             let late_expiry = event(&format!("late-{round}"), "EXPIRATION", &user, base + 5, base + DAY);
             let refreshes: Vec<Subscriber> = (0..RACERS)
-                .map(|racer| Subscriber {
-                    app_user_id: Some(user.clone()),
-                    original_app_user_id: None,
-                    aliases: Vec::new(),
-                    entitlements: vec![SubscriberEntitlement {
-                        entitlement: "pro".to_owned(),
-                        product_id: Some("pro_monthly".to_owned()),
-                        store: Some("APP_STORE".to_owned()),
-                        environment: None,
-                        period_type: None,
-                        purchased_at_ms: None,
-                        expires_at_ms: Some(base + DAY),
-                        grace_period_expires_at_ms: None,
-                    }],
-                    request_date_ms: Some(base + i64::try_from(racer).unwrap()),
+                .map(|racer| {
+                    let mut pro = SubscriberEntitlement::new("pro");
+                    pro.product_id = Some("pro_monthly".to_owned());
+                    pro.store = Some(Store::AppStore);
+                    pro.expires_at_ms = Some(base + DAY);
+
+                    let mut subscriber = Subscriber::default();
+                    subscriber.app_user_id = Some(user.clone());
+                    subscriber.entitlements = vec![pro];
+                    subscriber.request_date_ms = Some(base + i64::try_from(racer).unwrap());
+                    subscriber
                 })
                 .collect();
             let (user_id, app_user_id) = (UserId::new(&user), AppUserId::new(&user));
