@@ -1141,3 +1141,162 @@ async fn pruning_can_also_delete_events_left_unapplied_long_ago(app: Application
         0
     );
 }
+
+#[laravel::test(app = create)]
+async fn of_two_events_from_the_same_moment_that_grant_access_the_later_arrival_is_kept(app: Application) {
+    let now = now_ms();
+    deliver(&app, &purchase("e1", "RENEWAL", "42", now, Some(now + DAY))).await;
+    deliver(&app, &purchase("e2", "RENEWAL", "42", now, Some(now + 2 * DAY))).await;
+
+    let stored = app
+        .resolve::<RevenueCat>()
+        .await
+        .entitlements(&user("42"))
+        .await
+        .unwrap();
+    assert_eq!(stored[0].last_event_id.as_deref(), Some("e2"));
+    assert_eq!(
+        stored[0].expires_at.map(laravel::time::Timestamp::as_millisecond),
+        Some(now + 2 * DAY)
+    );
+
+    deliver(&app, &purchase("e3", "EXPIRATION", "42", now, Some(now))).await;
+    deliver(&app, &purchase("e4", "EXPIRATION", "42", now, Some(now - 1))).await;
+    let stored = app
+        .resolve::<RevenueCat>()
+        .await
+        .entitlements(&user("42"))
+        .await
+        .unwrap();
+    assert_eq!(stored[0].last_event_id.as_deref(), Some("e4"));
+}
+
+#[laravel::test(app = create)]
+async fn a_transfer_leaves_alone_what_had_already_ended(app: Application) {
+    let now = now_ms();
+    deliver(
+        &app,
+        &purchase("e1", "INITIAL_PURCHASE", "42", now - 3 * DAY, Some(FAR)),
+    )
+    .await;
+    deliver(
+        &app,
+        &purchase("e2", "EXPIRATION", "42", now - 2 * DAY, Some(now - 2 * DAY)),
+    )
+    .await;
+
+    let transfer = json!({
+        "id": "e3",
+        "type": "TRANSFER",
+        "environment": "PRODUCTION",
+        "transferred_from": ["42"],
+        "transferred_to": ["43"],
+        "event_timestamp_ms": now - DAY,
+    });
+    deliver(&app, &transfer).await.assert_json_path("status", "processed");
+
+    let stored = app
+        .resolve::<RevenueCat>()
+        .await
+        .entitlements(&user("42"))
+        .await
+        .unwrap();
+    assert_eq!(stored[0].last_event_type, "EXPIRATION");
+    assert_eq!(stored[0].last_event_id.as_deref(), Some("e2"));
+}
+
+fn billing_issue(now: i64) -> Value {
+    let mut issue = purchase("e1", "BILLING_ISSUE", "42", now - 1, Some(now - DAY));
+    issue["grace_period_expiration_at_ms"] = json!(now + DAY);
+    issue
+}
+
+fn in_grace_period(now: i64) -> Value {
+    subscriber_response(
+        now,
+        &json!({ "pro": {
+            "product_identifier": "pro_monthly",
+            "expires_date": now - DAY,
+            "grace_period_expires_date": now + DAY,
+        } }),
+    )
+}
+
+#[laravel::test(app = create)]
+async fn a_billing_grace_period_keeps_access_past_the_expiry(app: Application) {
+    let now = now_ms();
+    deliver(&app, &billing_issue(now))
+        .await
+        .assert_json_path("status", "processed");
+
+    assert!(has_pro(&app, "42").await);
+
+    let _http = client::fake().with("api.revenuecat.com/*", in_grace_period(now));
+    let refreshed = app.resolve::<RevenueCat>().await.refresh(&user("42")).await.unwrap();
+    assert_eq!(
+        refreshed[0].expires_at.map(laravel::time::Timestamp::as_millisecond),
+        Some(now + DAY)
+    );
+    assert!(has_pro(&app, "42").await);
+}
+
+fn without_grace_periods() -> Application {
+    configure().with_envs([("REVENUECAT_GRACE_PERIODS", "false")]).create()
+}
+
+#[laravel::test(app = without_grace_periods)]
+async fn access_ends_at_the_expiry_where_grace_periods_do_not_count(app: Application) {
+    let now = now_ms();
+    deliver(&app, &billing_issue(now))
+        .await
+        .assert_json_path("status", "processed");
+
+    assert!(!has_pro(&app, "42").await);
+    let revenuecat = app.resolve::<RevenueCat>().await;
+    let stored = revenuecat.entitlements(&user("42")).await.unwrap();
+    assert_eq!(
+        stored[0].expires_at.map(laravel::time::Timestamp::as_millisecond),
+        Some(now - DAY)
+    );
+
+    let _http = client::fake().with("api.revenuecat.com/*", in_grace_period(now));
+    let refreshed = revenuecat.refresh(&user("42")).await.unwrap();
+    assert_eq!(
+        refreshed[0].expires_at.map(laravel::time::Timestamp::as_millisecond),
+        Some(now - DAY)
+    );
+    assert!(!has_pro(&app, "42").await);
+}
+
+#[laravel::test(app = create)]
+async fn an_expiration_ends_only_a_temporary_grant_of_the_same_entitlement(app: Application) {
+    let now = now_ms();
+    let grant = json!({
+        "id": "e1",
+        "type": "TEMPORARY_ENTITLEMENT_GRANT",
+        "app_user_id": "42",
+        "entitlement_ids": ["ads_free"],
+        "store": "APP_STORE",
+        "event_timestamp_ms": now - 3_000,
+    });
+    deliver(&app, &grant).await;
+    let mut other_product = lifetime("e2", "NON_RENEWING_PURCHASE", "42", now - 2_000);
+    other_product["product_id"] = json!("pro_lifetime_web");
+    deliver(&app, &other_product).await;
+
+    deliver(
+        &app,
+        &purchase("e3", "EXPIRATION", "42", now - 1_000, Some(now - 1_000)),
+    )
+    .await;
+
+    let revenuecat = app.resolve::<RevenueCat>().await;
+    assert!(revenuecat.has_active(&user("42"), Access::AdsFree).await.unwrap());
+    assert!(has_pro(&app, "42").await);
+    let stored = revenuecat.entitlements(&user("42")).await.unwrap();
+    let types: Vec<&str> = stored.iter().map(|e| e.last_event_type.as_str()).collect();
+    assert_eq!(
+        types,
+        ["TEMPORARY_ENTITLEMENT_GRANT", "NON_RENEWING_PURCHASE", "EXPIRATION"]
+    );
+}

@@ -370,14 +370,15 @@ impl WebhookEvent {
     /// RevenueCat sends the last two when a purchase is refunded.
     #[must_use]
     pub fn ends_access(&self) -> bool {
-        matches!(self.access(0), Ok(Some(Access::Ended { .. })))
+        matches!(self.access(0, true), Ok(Some(Access::Ended { .. })))
     }
 
     /// When the access this event grants ends, if it ever does: the expiry, or the end of a later
-    /// billing grace period, and no later than a day after a `TEMPORARY_ENTITLEMENT_GRANT`.
+    /// billing grace period, and no later than a day after a `TEMPORARY_ENTITLEMENT_GRANT`. With
+    /// `REVENUECAT_GRACE_PERIODS` off, the service stores the expiry alone.
     #[must_use]
     pub fn expires_at_ms(&self) -> Option<i64> {
-        let expires = self.expiry();
+        let expires = self.expiry(true);
         if self.event_type != EventType::TemporaryEntitlementGrant {
             return expires;
         }
@@ -390,16 +391,19 @@ impl WebhookEvent {
         }
     }
 
-    /// The expiry, or the end of a later billing grace period.
-    fn expiry(&self) -> Option<i64> {
+    /// The expiry, or the end of a later billing grace period where those count.
+    fn expiry(&self, grace_periods: bool) -> Option<i64> {
+        let grace = self.grace_period_expiration_at_ms.filter(|_| grace_periods);
+
         self.expiration_at_ms
-            .map(|expires| expires.max(self.grace_period_expiration_at_ms.unwrap_or(expires)))
+            .map(|expires| expires.max(grace.unwrap_or(expires)))
     }
 
     /// The access this event gives its purchase, `None` for an event that isn't about
     /// entitlements. `at` is when the event happened, for one that carries no time of its own.
-    pub(crate) fn access(&self, at: i64) -> Result<Option<Access>, Incomplete> {
-        let expiry = self.expiry();
+    /// `grace_periods` is whether a billing grace period extends the expiry.
+    pub(crate) fn access(&self, at: i64, grace_periods: bool) -> Result<Option<Access>, Incomplete> {
+        let expiry = self.expiry(grace_periods);
         let access = match self.event_type.rule() {
             Rule::Nothing => return Ok(None),
             Rule::Ends => Access::Ended { expired_at: expiry },
@@ -525,12 +529,7 @@ pub(crate) fn millis(value: Option<&Value>) -> Option<i64> {
 
     number
         .as_i64()
-        .or_else(|| {
-            number
-                .as_f64()
-                .filter(|value| value.is_finite() && value.abs() < 9.0e15)
-                .map(|value| value.round() as i64)
-        })
+        .or_else(|| number.as_f64().map(|value| value.round() as i64))
         // A time no timestamp can hold couldn't be read back from the database.
         .filter(|&millis| Timestamp::from_millisecond(millis).is_ok())
 }
@@ -576,6 +575,10 @@ mod tests {
             assert_eq!(serde_json::to_value(&event_type).unwrap(), json!(name));
         }
 
+        assert_ne!(EventType::Renewal, "EXPIRATION");
+        assert_ne!(EventType::Renewal, *"EXPIRATION");
+        assert_eq!(EventType::Renewal, *"RENEWAL");
+
         let other = EventType::from_name("SOMETHING_NEW");
         assert_eq!(other, EventType::Other("SOMETHING_NEW".to_owned()));
         assert_eq!(other.as_str(), "SOMETHING_NEW");
@@ -590,7 +593,7 @@ mod tests {
     fn only_a_one_time_purchase_lasts_forever() {
         let at = 1_700_000_000_000_i64;
         let access = |event_type: &str, expires: Option<i64>| {
-            event(json!({ "type": event_type, "expiration_at_ms": expires })).access(at)
+            event(json!({ "type": event_type, "expiration_at_ms": expires })).access(at, true)
         };
 
         assert_eq!(access("NON_RENEWING_PURCHASE", None), Ok(Some(Access::Forever)));
@@ -644,13 +647,13 @@ mod tests {
         assert_eq!(refund.cancel_reason.as_deref(), Some("CUSTOMER_SUPPORT"));
         assert!(refund.ends_access());
         assert_eq!(
-            refund.access(0),
+            refund.access(0, true),
             Ok(Some(Access::Ended {
                 expired_at: Some(1_900_000_000_000)
             }))
         );
         assert!(!unsubscribe.ends_access());
-        assert_eq!(unsubscribe.access(0), Ok(Some(Access::Until(1_800_000_000_000))));
+        assert_eq!(unsubscribe.access(0, true), Ok(Some(Access::Until(1_800_000_000_000))));
     }
 
     #[test]
@@ -661,7 +664,7 @@ mod tests {
         assert_eq!(millis(Some(&json!(253_402_207_200_000_i64))), Some(253_402_207_200_000));
 
         let far = event(json!({ "type": "TEMPORARY_ENTITLEMENT_GRANT" }));
-        assert_eq!(far.access(i64::MAX), Ok(Some(Access::Until(i64::MAX))));
+        assert_eq!(far.access(i64::MAX, true), Ok(Some(Access::Until(i64::MAX))));
     }
 
     #[test]
@@ -697,7 +700,10 @@ mod tests {
     fn a_temporary_grant_without_a_time_counts_from_when_it_arrived() {
         let grant = event(json!({ "type": "TEMPORARY_ENTITLEMENT_GRANT" }));
         assert_eq!(grant.expires_at_ms(), None);
-        assert_eq!(grant.access(1_000), Ok(Some(Access::Until(1_000 + TEMPORARY_GRANT_MS))));
+        assert_eq!(
+            grant.access(1_000, true),
+            Ok(Some(Access::Until(1_000 + TEMPORARY_GRANT_MS)))
+        );
     }
 
     #[test]
@@ -729,6 +735,35 @@ mod tests {
         }));
         assert_eq!(past.expires_at_ms(), Some(1_601_319_047_000));
         assert_eq!(event(json!({ "type": "RENEWAL" })).expires_at_ms(), None);
+    }
+
+    #[test]
+    fn a_billing_grace_period_counts_only_when_grace_periods_do() {
+        let issue = event(json!({
+            "type": "BILLING_ISSUE",
+            "expiration_at_ms": 1_601_319_047_000_i64,
+            "grace_period_expiration_at_ms": 1_601_933_447_000_i64,
+        }));
+        let expiration = event(json!({
+            "type": "EXPIRATION",
+            "expiration_at_ms": 1_601_319_047_000_i64,
+            "grace_period_expiration_at_ms": 1_601_933_447_000_i64,
+        }));
+
+        assert_eq!(issue.access(0, true), Ok(Some(Access::Until(1_601_933_447_000))));
+        assert_eq!(issue.access(0, false), Ok(Some(Access::Until(1_601_319_047_000))));
+        assert_eq!(
+            expiration.access(0, true),
+            Ok(Some(Access::Ended {
+                expired_at: Some(1_601_933_447_000)
+            }))
+        );
+        assert_eq!(
+            expiration.access(0, false),
+            Ok(Some(Access::Ended {
+                expired_at: Some(1_601_319_047_000)
+            }))
+        );
     }
 
     #[test]
@@ -922,6 +957,7 @@ mod tests {
             reason in proptest::option::of(prop::sample::select(vec!["UNSUBSCRIBE", "BILLING_ERROR", "CUSTOMER_SUPPORT"])),
             stamped in proptest::option::of(0_i64..4_000_000_000_000),
             at in 0_i64..4_000_000_000_000,
+            grace_periods: bool,
         ) {
             let event = event(json!({
                 "type": name,
@@ -930,7 +966,7 @@ mod tests {
                 "cancel_reason": reason,
                 "event_timestamp_ms": stamped,
             }));
-            let access = event.access(at);
+            let access = event.access(at, grace_periods);
             let one_time = matches!(name.as_str(), "NON_RENEWING_PURCHASE" | "REFUND_REVERSED");
 
             // Access never ends only for a one-time purchase without an expiry.
@@ -941,6 +977,13 @@ mod tests {
                 prop_assert!(expires.is_none() && event.changes_entitlements());
             }
             prop_assert_eq!(event.ends_access(), matches!(access, Ok(Some(Access::Ended { .. }))));
+            // Whether grace periods count changes when access ends, never whether it does.
+            let other = event.access(at, !grace_periods);
+            prop_assert_eq!(access.is_err(), other.is_err());
+            prop_assert_eq!(
+                access.ok().flatten().map(Access::is_active),
+                other.ok().flatten().map(Access::is_active)
+            );
             if name == "EXPIRATION" || (name == "CANCELLATION" && (reason == Some("CUSTOMER_SUPPORT") || expires.is_none())) {
                 prop_assert!(event.ends_access());
             }
@@ -948,6 +991,7 @@ mod tests {
                 Ok(Some(Access::Until(until))) => {
                     // Never past the later of the expiry and the grace period, and a temporary
                     // grant never past a day.
+                    let grace = grace.filter(|_| grace_periods);
                     let latest = expires.map(|expires| expires.max(grace.unwrap_or(expires)));
                     if name == "TEMPORARY_ENTITLEMENT_GRANT" {
                         let limit = stamped.unwrap_or(at) + TEMPORARY_GRANT_MS;

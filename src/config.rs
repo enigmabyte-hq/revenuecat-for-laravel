@@ -49,6 +49,11 @@ pub struct RevenueCatConfig {
     #[env("REVENUECAT_ENVIRONMENTS")]
     pub environments: Option<String>,
 
+    /// Whether a billing grace period keeps access past the expiry: RevenueCat gives its end while
+    /// a store retries a failed renewal. Turned off, access ends at the expiry.
+    #[env("REVENUECAT_GRACE_PERIODS", default = true)]
+    pub grace_periods: bool,
+
     /// How many times to try a webhook or refresh when the database picks it as a deadlock
     /// victim, or (MariaDB 11.6 and later) a row it waited for changed under it.
     #[env("REVENUECAT_TRANSACTION_ATTEMPTS", default = 5)]
@@ -176,6 +181,7 @@ impl fmt::Debug for RevenueCatConfig {
             .field("api_url", &self.api_url)
             .field("default_entitlement", &self.default_entitlement)
             .field("environments", &self.environments)
+            .field("grace_periods", &self.grace_periods)
             .field("transaction_attempts", &self.transaction_attempts)
             .finish()
     }
@@ -201,6 +207,7 @@ mod tests {
         assert!(output.contains(r#"secret_key: Some("[redacted]")"#));
         assert!(output.contains(r#"api_url: "https://api.revenuecat.com""#));
         assert!(output.contains("transaction_attempts: 5"));
+        assert!(output.contains("grace_periods: true"));
     }
 
     #[test]

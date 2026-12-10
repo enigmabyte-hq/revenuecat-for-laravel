@@ -37,8 +37,21 @@ pub struct SubscriberEntitlement {
     pub period_type: Option<String>,
     /// When it was purchased, in milliseconds since the Unix epoch.
     pub purchased_at_ms: Option<i64>,
-    /// When it stops granting access, if it ever does.
+    /// When it expires, if it ever does.
     pub expires_at_ms: Option<i64>,
+    /// When its billing grace period ends, during one.
+    pub grace_period_expires_at_ms: Option<i64>,
+}
+
+impl SubscriberEntitlement {
+    /// When it stops granting access, if it ever does: the expiry, or the end of a later billing
+    /// grace period where those count.
+    #[must_use]
+    pub fn expires_at_ms_with(&self, grace_periods: bool) -> Option<i64> {
+        let grace = self.grace_period_expires_at_ms.filter(|_| grace_periods);
+
+        self.expires_at_ms.map(|expires| expires.max(grace.unwrap_or(expires)))
+    }
 }
 
 impl Subscriber {
@@ -77,9 +90,6 @@ impl Subscriber {
                     }
                     (product, _) => product,
                 };
-                // During a billing grace period the entitlement keeps access past its expiry.
-                let expires_at_ms = date(entitlement.get("expires_date"))
-                    .map(|expires| expires.max(date(entitlement.get("grace_period_expires_date")).unwrap_or(expires)));
 
                 Some(SubscriberEntitlement {
                     entitlement: identifier,
@@ -91,7 +101,8 @@ impl Subscriber {
                     }),
                     period_type: upper("period_type"),
                     purchased_at_ms: date(entitlement.get("purchase_date")),
-                    expires_at_ms,
+                    expires_at_ms: date(entitlement.get("expires_date")),
+                    grace_period_expires_at_ms: date(entitlement.get("grace_period_expires_date")),
                     product_id,
                 })
             })
@@ -278,8 +289,19 @@ mod tests {
         .unwrap();
 
         let find = |name: &str| subscriber.entitlements.iter().find(|e| e.entitlement == name).unwrap();
-        assert_eq!(find("pro").expires_at_ms, Some(1_567_199_260_000));
+        assert_eq!(find("pro").expires_at_ms, Some(1_565_816_860_000));
+        assert_eq!(find("pro").grace_period_expires_at_ms, Some(1_567_199_260_000));
+        assert_eq!(find("pro").expires_at_ms_with(true), Some(1_567_199_260_000));
+        assert_eq!(find("pro").expires_at_ms_with(false), Some(1_565_816_860_000));
         assert_eq!(find("lifetime").expires_at_ms, None);
+        assert_eq!(find("lifetime").grace_period_expires_at_ms, None);
+        assert_eq!(find("lifetime").expires_at_ms_with(true), None);
+
+        let mut earlier = find("pro").clone();
+        earlier.grace_period_expires_at_ms = Some(1);
+        assert_eq!(earlier.expires_at_ms_with(true), Some(1_565_816_860_000));
+        earlier.expires_at_ms = None;
+        assert_eq!(earlier.expires_at_ms_with(true), None);
     }
 
     #[test]

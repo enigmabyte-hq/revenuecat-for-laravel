@@ -548,8 +548,12 @@ impl RevenueCat {
             let mut keys = Vec::new();
             let named = access.map_or_else(Vec::new, |access| {
                 named_entitlements(event, access, default_entitlement)
+                    .into_iter()
+                    .map(|entitlement| (entitlement, access))
+                    .collect()
             });
-            for (entitlement, access) in named.iter().zip(std::iter::repeat(access).flatten()) {
+            for (entitlement, access) in &named {
+                let access = *access;
                 let change = Change {
                     user_id: user_id.as_str(),
                     entitlement,
@@ -611,9 +615,11 @@ impl RevenueCat {
         if !self.config.accepts_environment(event.environment.as_deref()) {
             return Err(other_environment());
         }
-        let access = event.access(at).map_err(|_| Handled::Incomplete {
-            event_id: event.id.clone(),
-        })?;
+        let access = event
+            .access(at, self.config.grace_periods)
+            .map_err(|_| Handled::Incomplete {
+                event_id: event.id.clone(),
+            })?;
         // RevenueCat's temporary grants name no environment.
         let grants = access.is_some_and(Access::is_active) && event.event_type != EventType::TemporaryEntitlementGrant;
         if grants && event.environment.is_none() && !self.config.accepts_unnamed_environment() {
@@ -768,7 +774,9 @@ impl RevenueCat {
                     environment: entitlement.environment.as_deref(),
                     period_type: entitlement.period_type.as_deref(),
                     purchased_at: entitlement.purchased_at_ms,
-                    access: entitlement.expires_at_ms.map_or(Access::Forever, Access::Until),
+                    access: entitlement
+                        .expires_at_ms_with(self.config.grace_periods)
+                        .map_or(Access::Forever, Access::Until),
                     event_type: SUBSCRIBER_REFRESH,
                     event_id: None,
                     at,

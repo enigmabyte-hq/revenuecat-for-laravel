@@ -22,12 +22,26 @@ fn cases() -> u32 {
 /// leave the service and the reference model in agreement at every step.
 #[laravel::test]
 async fn the_service_agrees_with_the_model() {
-    let app = common::create();
+    agree_with_the_model(common::create()).await;
+}
+
+/// The same where billing grace periods don't count.
+#[laravel::test]
+async fn the_service_agrees_with_the_model_without_grace_periods() {
+    let app = common::configure()
+        .with_envs([("REVENUECAT_GRACE_PERIODS", "false")])
+        .create();
+
+    agree_with_the_model(app).await;
+}
+
+async fn agree_with_the_model(app: laravel::testing::prelude::Application) {
     let mut runner = TestRunner::new(Config::default());
     let inputs = common::steps();
 
     app.scope(async || {
         let service = app.resolve::<RevenueCat>().await;
+        let mut graced = 0;
 
         for case in 0..cases() {
             let (facts, steps) = inputs.new_tree(&mut runner).unwrap().current();
@@ -37,7 +51,11 @@ async fn the_service_agrees_with_the_model() {
             if let Err(disagreement) = common::play(&service, &facts, &steps).await {
                 panic!("case {case}: {disagreement}\nfacts: {facts:#?}\nsteps: {steps:#?}");
             }
+            graced += usize::from(common::has_a_later_grace_period(&facts));
         }
+
+        // The cases must reach the rule the setting changes.
+        assert!(graced > 0, "no case had a grace period ending after its expiry");
     })
     .await;
 }

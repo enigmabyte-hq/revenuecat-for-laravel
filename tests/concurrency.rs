@@ -165,6 +165,7 @@ async fn racing_deliveries_apply_each_event_once_and_the_newest_wins() {
                         period_type: None,
                         purchased_at_ms: None,
                         expires_at_ms: Some(base + DAY),
+                        grace_period_expires_at_ms: None,
                     }],
                     request_date_ms: Some(base + i64::try_from(racer).unwrap()),
                 })

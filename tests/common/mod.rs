@@ -131,6 +131,8 @@ pub struct Fact {
     /// Days from now the purchase expires: negative in the past, `None` never.
     expires_in_days: Option<i64>,
     at_offset: i64,
+    /// Days from now a billing grace period ends, if the purchase is in one.
+    grace_in_days: Option<i64>,
     /// For a cancellation, whether customer support made it.
     by_support: bool,
     /// For a transfer, the index into `USERS` of the user it moved purchases away from.
@@ -159,17 +161,21 @@ fn fact(types: usize) -> impl Strategy<Value = Fact> {
         0_i64..1_000,
         prop::bool::weighted(0.3),
         prop_oneof![1 => Just(None), 3 => (0..USERS.len()).prop_map(Some)],
+        prop_oneof![3 => Just(None), 1 => (-40_i64..=-1).prop_map(Some), 2 => (1_i64..=70).prop_map(Some)],
     )
         .prop_map(
-            |(user, product, entitlements, event_type, expires_in_days, at_offset, by_support, from)| Fact {
-                user,
-                product,
-                entitlements: entitlements.into_iter().collect(),
-                event_type,
-                expires_in_days,
-                at_offset,
-                by_support,
-                from,
+            |(user, product, entitlements, event_type, expires_in_days, at_offset, by_support, from, grace_in_days)| {
+                Fact {
+                    user,
+                    product,
+                    entitlements: entitlements.into_iter().collect(),
+                    event_type,
+                    expires_in_days,
+                    grace_in_days,
+                    at_offset,
+                    by_support,
+                    from,
+                }
             },
         )
 }
@@ -216,6 +222,7 @@ fn event_json(base: i64, index: usize, fact: &Fact) -> Value {
         "period_type": "NORMAL",
         "purchased_at_ms": base - 40 * DAY,
         "expiration_at_ms": fact.expires_in_days.map(|days| base + days * DAY),
+        "grace_period_expiration_at_ms": fact.grace_in_days.map(|days| base + days * DAY),
         "event_timestamp_ms": moment(base, fact.at_offset, index),
     })
 }
@@ -279,13 +286,38 @@ enum Outcome {
     Refreshed,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Model {
     rows: BTreeMap<Key, Stored>,
     processed: BTreeSet<String>,
+    /// Whether a billing grace period keeps access past the expiry.
+    grace_periods: bool,
 }
 
+/// One purchase a refresh lists: product, entitlement, and the days from now its expiry and its
+/// grace period end.
+type Listed = (usize, usize, Option<i64>, Option<i64>);
+
 impl Model {
+    fn new(grace_periods: bool) -> Self {
+        Self {
+            rows: BTreeMap::new(),
+            processed: BTreeSet::new(),
+            grace_periods,
+        }
+    }
+
+    /// When a purchase stops granting access: its expiry, or the end of a later grace period
+    /// where those count.
+    fn expires_at(&self, base: i64, expires_in_days: Option<i64>, grace_in_days: Option<i64>) -> Option<i64> {
+        let days = match (expires_in_days?, grace_in_days) {
+            (expires, Some(grace)) if self.grace_periods => expires.max(grace),
+            (expires, _) => expires,
+        };
+
+        Some(base + days * DAY)
+    }
+
     /// Store a row unless the one held is newer. Equal times can't happen: every fact has its own.
     fn store(&mut self, row: Stored) {
         match self.rows.get_mut(&key(&row)) {
@@ -314,7 +346,7 @@ impl Model {
         }
         let event_type = TYPES[fact.event_type];
         let at = moment(base, fact.at_offset, index);
-        let expires_at = fact.expires_in_days.map(|days| base + days * DAY);
+        let expires_at = self.expires_at(base, fact.expires_in_days, fact.grace_in_days);
         if SUBSCRIPTION_TYPES.contains(&event_type) && expires_at.is_none() {
             return Outcome::Incomplete;
         }
@@ -395,11 +427,11 @@ impl Model {
         }
     }
 
-    fn refresh(&mut self, base: i64, user: usize, listed: &[(usize, usize, Option<i64>)], at: i64) -> Outcome {
+    fn refresh(&mut self, base: i64, user: usize, listed: &[Listed], at: i64) -> Outcome {
         let user_id = USERS[user];
         let mut expected = BTreeSet::new();
 
-        for &(product, entitlement, expires_in_days) in listed {
+        for &(product, entitlement, expires_in_days, grace_in_days) in listed {
             let (store, product) = PRODUCTS[product];
             let row = Stored {
                 user_id: user_id.to_owned(),
@@ -410,7 +442,7 @@ impl Model {
                 period_type: Some("NORMAL".to_owned()),
                 app_user_id: Some(user_id.to_owned()),
                 purchased_at: Some(base - 40 * DAY),
-                expires_at: expires_in_days.map(|days| base + days * DAY),
+                expires_at: self.expires_at(base, expires_in_days, grace_in_days),
                 active: true,
                 last_event_type: "SUBSCRIBER_REFRESH".to_owned(),
                 last_event_id: None,
@@ -452,35 +484,38 @@ impl Model {
 
 /// The purchases a refresh lists: one per listed fact's product and entitlements, as RevenueCat
 /// would report them.
-fn listed(facts: &[Fact], indexes: &[usize]) -> Vec<(usize, usize, Option<i64>)> {
-    let mut listed: Vec<(usize, usize, Option<i64>)> = Vec::new();
+fn listed(facts: &[Fact], indexes: &[usize]) -> Vec<Listed> {
+    let mut listed: Vec<Listed> = Vec::new();
     for &index in indexes {
         let fact = &facts[index];
         for &entitlement in &fact.entitlements {
             // RevenueCat lists each entitlement once; the newest listed purchase is the one it shows.
-            listed.retain(|&(_, listed_entitlement, _)| listed_entitlement != entitlement);
-            listed.push((fact.product, entitlement, fact.expires_in_days));
+            listed.retain(|&(_, listed_entitlement, _, _)| listed_entitlement != entitlement);
+            listed.push((fact.product, entitlement, fact.expires_in_days, fact.grace_in_days));
         }
     }
     listed
 }
 
-fn subscriber(base: i64, user: usize, listed: &[(usize, usize, Option<i64>)], at: i64) -> Subscriber {
+fn subscriber(base: i64, user: usize, listed: &[Listed], at: i64) -> Subscriber {
     Subscriber {
         app_user_id: Some(USERS[user].to_owned()),
         original_app_user_id: None,
         aliases: Vec::new(),
         entitlements: listed
             .iter()
-            .map(|&(product, entitlement, expires_in_days)| SubscriberEntitlement {
-                entitlement: Access::ALL[entitlement].identifier().to_owned(),
-                product_id: Some(PRODUCTS[product].1.to_owned()),
-                store: Some(PRODUCTS[product].0.to_owned()),
-                environment: Some("PRODUCTION".to_owned()),
-                period_type: Some("NORMAL".to_owned()),
-                purchased_at_ms: Some(base - 40 * DAY),
-                expires_at_ms: expires_in_days.map(|days| base + days * DAY),
-            })
+            .map(
+                |&(product, entitlement, expires_in_days, grace_in_days)| SubscriberEntitlement {
+                    entitlement: Access::ALL[entitlement].identifier().to_owned(),
+                    product_id: Some(PRODUCTS[product].1.to_owned()),
+                    store: Some(PRODUCTS[product].0.to_owned()),
+                    environment: Some("PRODUCTION".to_owned()),
+                    period_type: Some("NORMAL".to_owned()),
+                    purchased_at_ms: Some(base - 40 * DAY),
+                    expires_at_ms: expires_in_days.map(|days| base + days * DAY),
+                    grace_period_expires_at_ms: grace_in_days.map(|days| base + days * DAY),
+                },
+            )
             .collect(),
         request_date_ms: Some(at),
     }
@@ -652,11 +687,20 @@ async fn check_invariants(service: &RevenueCat, delivered: &BTreeSet<String>, ap
     Ok(())
 }
 
+/// Whether any fact is in a grace period that ends after its expiry.
+pub fn has_a_later_grace_period(facts: &[Fact]) -> bool {
+    facts.iter().any(|fact| {
+        fact.expires_in_days
+            .zip(fact.grace_in_days)
+            .is_some_and(|(expires, grace)| grace > expires)
+    })
+}
+
 /// Play the steps against the model and the service, and compare after every step: the outcome,
 /// every stored row of both users, and whether each user has each entitlement now.
 pub async fn play(service: &RevenueCat, facts: &[Fact], steps: &[Step]) -> Result<(), String> {
     let base = now_ms();
-    let mut model = Model::default();
+    let mut model = Model::new(service.config().grace_periods);
     let mut delivered = BTreeSet::new();
 
     for (number, step) in steps.iter().enumerate() {
