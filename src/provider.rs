@@ -37,7 +37,8 @@ laravel::db::migrations!(fn migrations = "database/migrations");
 ///
 /// Booting fails when `REVENUECAT_WEBHOOK_AUTHORIZATION` is set but shorter than
 /// [`RevenueCatConfig::MIN_WEBHOOK_AUTHORIZATION`], or when `REVENUECAT_ENVIRONMENTS` names
-/// anything but `PRODUCTION` and `SANDBOX`.
+/// anything but `PRODUCTION` and `SANDBOX`, or when `REVENUECAT_DEFAULT_ENTITLEMENT` is longer than
+/// 255 characters.
 pub struct RevenueCatServiceProvider {
     users: Arc<dyn Users>,
 }
@@ -87,15 +88,7 @@ impl ServiceProvider for RevenueCatServiceProvider {
     }
 
     fn boot(&self, app: &Container) -> impl Future<Output = laravel::Result<()>> + Send {
-        let config = app.config().section::<RevenueCatConfig>();
-        let problem = if config.weak_webhook_authorization() {
-            Some(format!(
-                "REVENUECAT_WEBHOOK_AUTHORIZATION must be at least {} characters. Generate one with `openssl rand -hex 32`.",
-                RevenueCatConfig::MIN_WEBHOOK_AUTHORIZATION
-            ))
-        } else {
-            config.environments().err()
-        };
+        let problem = app.config().section::<RevenueCatConfig>().problem();
 
         async move {
             match problem {

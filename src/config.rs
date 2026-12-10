@@ -156,6 +156,31 @@ impl RevenueCatConfig {
             .any(|accepted| accepted == environment)
     }
 
+    /// What is wrong with the settings, if anything: a short webhook authorization, an
+    /// environment that doesn't exist, or a default entitlement too long to store.
+    pub(crate) fn problem(&self) -> Option<String> {
+        if self.weak_webhook_authorization() {
+            return Some(format!(
+                "REVENUECAT_WEBHOOK_AUTHORIZATION must be at least {} characters. Generate one with `openssl rand -hex 32`.",
+                Self::MIN_WEBHOOK_AUTHORIZATION
+            ));
+        }
+        if let Err(problem) = self.environments() {
+            return Some(problem);
+        }
+        if self
+            .default_entitlement()
+            .is_some_and(|entitlement| !crate::lengths::fits(entitlement, crate::lengths::ID))
+        {
+            return Some(format!(
+                "REVENUECAT_DEFAULT_ENTITLEMENT is longer than {} characters.",
+                crate::lengths::ID
+            ));
+        }
+
+        None
+    }
+
     pub(crate) fn secret_key(&self) -> Option<&str> {
         present(self.secret_key.as_deref())
     }
@@ -342,6 +367,32 @@ mod tests {
                 Err(_) => proptest::prop_assert!(unknown || !(production || sandbox)),
             }
         }
+    }
+
+    #[test]
+    fn the_settings_say_what_is_wrong_with_them() {
+        let with = |change: fn(&mut RevenueCatConfig)| {
+            let mut config = RevenueCatConfig::default();
+            change(&mut config);
+            config.problem()
+        };
+
+        assert_eq!(with(|_| {}), None);
+        assert!(
+            with(|config| config.webhook_authorization = Some("short".to_owned()))
+                .unwrap()
+                .contains("at least 32 characters")
+        );
+        assert!(
+            with(|config| config.environments = Some("PROD".to_owned()))
+                .unwrap()
+                .contains("`PROD`")
+        );
+        assert_eq!(with(|config| config.default_entitlement = Some("d".repeat(255))), None);
+        assert_eq!(
+            with(|config| config.default_entitlement = Some("d".repeat(256))).as_deref(),
+            Some("REVENUECAT_DEFAULT_ENTITLEMENT is longer than 255 characters.")
+        );
     }
 
     #[test]
