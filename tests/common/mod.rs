@@ -149,6 +149,8 @@ pub enum Step {
         listed: Vec<usize>,
         at_offset: i64,
     },
+    /// Delete everything stored for one user, as when their account is deleted.
+    Forget(usize),
 }
 
 fn fact(types: usize) -> impl Strategy<Value = Fact> {
@@ -188,6 +190,7 @@ pub fn steps() -> impl Strategy<Value = (Vec<Fact>, Vec<Step>)> {
             6 => (0..count).prop_map(Step::Deliver),
             1 => (0..USERS.len(), prop::collection::vec(0..count, 0..4), 0_i64..1_000)
                 .prop_map(|(user, listed, at_offset)| Step::Refresh { user, listed, at_offset }),
+            1 => (0..USERS.len()).prop_map(Step::Forget),
         ];
 
         (Just(facts), prop::collection::vec(step, 1..30))
@@ -287,6 +290,8 @@ enum Outcome {
     Incomplete,
     Processed,
     Refreshed,
+    /// How many entitlements and recorded events were deleted.
+    Forgot(u64, u64),
 }
 
 #[derive(Debug)]
@@ -471,6 +476,34 @@ impl Model {
         }
 
         Outcome::Refreshed
+    }
+
+    /// Delete a user's rows, the events applied for them, and the unapplied events that name
+    /// them. An event applied for someone else stays, whoever it names.
+    fn forget(&mut self, facts: &[Fact], delivered: &mut BTreeSet<String>, user: usize) -> Outcome {
+        let before = self.rows.len();
+        self.rows.retain(|_, row| row.user_id != USERS[user]);
+        let rows = before - self.rows.len();
+
+        let mut events = 0;
+        for (index, fact) in facts.iter().enumerate() {
+            let id = format!("event-{index}");
+            if !delivered.contains(&id) {
+                continue;
+            }
+            let theirs = if self.processed.contains(&id) {
+                fact.user.or(fact.from) == Some(user)
+            } else {
+                fact.user == Some(user)
+            };
+            if theirs {
+                delivered.remove(&id);
+                self.processed.remove(&id);
+                events += 1;
+            }
+        }
+
+        Outcome::Forgot(rows as u64, events)
     }
 
     fn rows_of(&self, user_id: &str) -> Vec<Stored> {
@@ -780,10 +813,51 @@ pub fn has_a_later_grace_period(facts: &[Fact]) -> bool {
     })
 }
 
+/// Whether the service holds the model's rows for every user, and says each has the
+/// entitlements the model says they have now.
+async fn agree(service: &RevenueCat, model: &Model, base: i64) -> Result<(), String> {
+    for user_id in USERS {
+        let stored = service
+            .entitlements(&user(user_id))
+            .await
+            .map_err(|error| error.to_string())?;
+        let mut rows: Vec<Stored> = stored.iter().map(Stored::from).collect();
+        rows.sort();
+        let expected_rows = model.rows_of(user_id);
+        if rows != expected_rows {
+            return Err(format!(
+                "user {user_id}:\nmodel   {expected_rows:#?}\nservice {rows:#?}"
+            ));
+        }
+
+        for &entitlement in Access::ALL {
+            let modelled = expected_rows.iter().any(|row| {
+                row.entitlement == entitlement.identifier()
+                    && row.active
+                    && row.expires_at.is_none_or(|expires_at| expires_at > base)
+            });
+            let has = service
+                .has_active(&user(user_id), entitlement)
+                .await
+                .map_err(|error| error.to_string())?;
+            if modelled != has {
+                return Err(format!(
+                    "user {user_id} {entitlement:?}: model {modelled}, service {has}"
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
 /// Play the steps against the model and the service, and compare after every step: the outcome,
 /// every stored row of both users, and whether each user has each entitlement now.
-pub async fn play(service: &RevenueCat, facts: &[Fact], steps: &[Step]) -> Result<(), String> {
+///
+/// Returns how many rows and recorded events the steps had forgotten.
+pub async fn play(service: &RevenueCat, facts: &[Fact], steps: &[Step]) -> Result<u64, String> {
     let base = now_ms();
+    let mut forgot = 0;
     let mut model = Model::new(service.config().grace_periods);
     let mut delivered = BTreeSet::new();
 
@@ -820,6 +894,17 @@ pub async fn play(service: &RevenueCat, facts: &[Fact], steps: &[Step]) -> Resul
                     .map_err(|error| format!("step {number}: {error}"))?;
                 (model.refresh(base, *user, &listed, at), Outcome::Refreshed)
             }
+            Step::Forget(user) => {
+                let forgotten = service
+                    .forget(&self::user(USERS[*user]))
+                    .await
+                    .map_err(|error| format!("step {number}: {error}"))?;
+                let expected = model.forget(facts, &mut delivered, *user);
+                if let Outcome::Forgot(rows, events) = expected {
+                    forgot += rows + events;
+                }
+                (expected, Outcome::Forgot(forgotten.entitlements, forgotten.events))
+            }
         };
 
         if expected != actual {
@@ -828,37 +913,9 @@ pub async fn play(service: &RevenueCat, facts: &[Fact], steps: &[Step]) -> Resul
             ));
         }
 
-        for user_id in USERS {
-            let stored = service
-                .entitlements(&user(user_id))
-                .await
-                .map_err(|error| format!("step {number}: {error}"))?;
-            let mut rows: Vec<Stored> = stored.iter().map(Stored::from).collect();
-            rows.sort();
-            let expected_rows = model.rows_of(user_id);
-            if rows != expected_rows {
-                return Err(format!(
-                    "step {number} ({step:?}), user {user_id}:\nmodel   {expected_rows:#?}\nservice {rows:#?}"
-                ));
-            }
-
-            for &entitlement in Access::ALL {
-                let modelled = expected_rows.iter().any(|row| {
-                    row.entitlement == entitlement.identifier()
-                        && row.active
-                        && row.expires_at.is_none_or(|expires_at| expires_at > base)
-                });
-                let has = service
-                    .has_active(&user(user_id), entitlement)
-                    .await
-                    .map_err(|error| format!("step {number}: {error}"))?;
-                if modelled != has {
-                    return Err(format!(
-                        "step {number}: user {user_id} {entitlement:?}: model {modelled}, service {has}"
-                    ));
-                }
-            }
-        }
+        agree(service, &model, base)
+            .await
+            .map_err(|error| format!("step {number} ({step:?}): {error}"))?;
         check_invariants(service, &delivered, model.processed.len())
             .await
             .map_err(|error| format!("step {number} ({step:?}): {error}"))?;
@@ -885,7 +942,7 @@ pub async fn play(service: &RevenueCat, facts: &[Fact], steps: &[Step]) -> Resul
         return Err("replaying the delivered events changed the stored entitlements".to_owned());
     }
 
-    Ok(())
+    Ok(forgot)
 }
 
 /// Facts, an order to deliver all of them in, and some repeats, for the order oracle.

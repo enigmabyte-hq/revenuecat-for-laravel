@@ -1717,6 +1717,19 @@ async fn a_replay_notifies_listeners_that_failed_when_the_event_was_applied(app:
     let again = revenuecat.replay().await.unwrap();
     assert_eq!((again.notified, again.unnotified), (0, 0));
     assert_eq!(HEARD.lock().unwrap().len(), 2);
+
+    // The same product starts to give a second entitlement, and this event names only that one.
+    let mut event = purchase("e3", "RENEWAL", "42", now + 2, Some(FAR + 2));
+    event["entitlement_ids"] = json!(["ads_free"]);
+    LISTENER_FAILS.store(true, std::sync::atomic::Ordering::SeqCst);
+    deliver(&app, &event).await.assert_status(500);
+    LISTENER_FAILS.store(false, std::sync::atomic::Ordering::SeqCst);
+
+    assert_eq!(revenuecat.replay().await.unwrap().notified, 1);
+    assert_eq!(
+        HEARD.lock().unwrap().last(),
+        Some(&("e3".to_owned(), "42".to_owned(), true, 1))
+    );
 }
 
 async fn stored_payload(event_id: &str) -> Value {

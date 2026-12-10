@@ -5,10 +5,13 @@
 
 mod common;
 
+use std::sync::atomic::Ordering;
+
 use laravel::db;
+use proptest::prelude::prop;
 use proptest::strategy::{Strategy, ValueTree};
 use proptest::test_runner::{Config, TestRunner};
-use revenuecat_for_laravel::RevenueCat;
+use revenuecat_for_laravel::{RevenueCat, WebhookProcessed};
 
 /// How many random cases each test plays. Raise it with `REVENUECAT_TEST_CASES` for a longer run.
 fn cases() -> u32 {
@@ -18,8 +21,8 @@ fn cases() -> u32 {
         .unwrap_or(100)
 }
 
-/// Random deliveries (repeated, out of order, for unknown customers, of every kind) and refreshes
-/// leave the service and the reference model in agreement at every step.
+/// Random deliveries (repeated, out of order, for unknown customers, of every kind), refreshes
+/// and forgotten users leave the service and the reference model in agreement at every step.
 #[laravel::test]
 async fn the_service_agrees_with_the_model() {
     agree_with_the_model(common::create()).await;
@@ -41,21 +44,25 @@ async fn agree_with_the_model(app: laravel::testing::prelude::Application) {
 
     app.scope(async || {
         let service = app.resolve::<RevenueCat>().await;
-        let mut graced = 0;
+        let (mut graced, mut forgot) = (0, 0);
 
         for case in 0..cases() {
             let (facts, steps) = inputs.new_tree(&mut runner).unwrap().current();
             db::table("revenuecat_events").delete().await.unwrap();
             db::table("revenuecat_entitlements").delete().await.unwrap();
 
-            if let Err(disagreement) = common::play(&service, &facts, &steps).await {
-                panic!("case {case}: {disagreement}\nfacts: {facts:#?}\nsteps: {steps:#?}");
+            match common::play(&service, &facts, &steps).await {
+                Ok(forgotten) => forgot += forgotten,
+                Err(disagreement) => panic!("case {case}: {disagreement}\nfacts: {facts:#?}\nsteps: {steps:#?}"),
             }
             graced += usize::from(common::has_a_later_grace_period(&facts));
         }
 
         // The cases must reach the rule the setting changes.
         assert!(graced > 0, "no case had a grace period ending after its expiry");
+        if cases() >= 20 {
+            assert!(forgot > 0, "no case forgot anything stored");
+        }
     })
     .await;
 }
@@ -192,6 +199,89 @@ async fn an_event_is_stored_whole_or_refused() {
         }
         db::table("revenuecat_events").delete().await.unwrap();
         db::table("revenuecat_entitlements").delete().await.unwrap();
+    })
+    .await;
+}
+
+static LISTENER_FAILS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HEARD: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// What the listener has heard since it was last asked: event id and user, sorted.
+fn heard() -> Vec<(String, String)> {
+    let mut heard = std::mem::take(&mut *HEARD.lock().unwrap());
+    heard.sort();
+    heard
+}
+
+/// Whichever deliveries a listener fails on, the entitlements end up the same, and one replay
+/// with the listener working tells it of every applied event exactly once, for the same user. A
+/// second replay has nothing left to tell.
+#[laravel::test]
+async fn a_listener_hears_of_every_applied_event_once() {
+    let app = common::configure()
+        .with_events(|events, _config| {
+            events.listen(
+                async |event: laravel::event::Event<WebhookProcessed>| -> laravel::Result<()> {
+                    if LISTENER_FAILS.load(Ordering::SeqCst) {
+                        return Err(laravel::abort_with(500, "the listener failed"));
+                    }
+                    HEARD
+                        .lock()
+                        .unwrap()
+                        .push((event.event.id.clone(), event.user_id.to_string()));
+                    Ok(())
+                },
+            );
+        })
+        .create();
+    let mut runner = TestRunner::new(Config::default());
+    let inputs = (common::steps(), prop::collection::vec(prop::bool::ANY, 12));
+
+    app.scope(async || {
+        let service = app.resolve::<RevenueCat>().await;
+        let clear = async || {
+            db::table("revenuecat_events").delete().await.unwrap();
+            db::table("revenuecat_entitlements").delete().await.unwrap();
+        };
+        let mut failed = 0;
+
+        for case in 0..cases() {
+            let ((facts, _), fails) = inputs.new_tree(&mut runner).unwrap().current();
+            let base = common::now_ms();
+
+            clear().await;
+            LISTENER_FAILS.store(false, Ordering::SeqCst);
+            heard();
+            for index in 0..facts.len() {
+                common::deliver(&service, base, &facts, index).await.unwrap();
+            }
+            let undisturbed = (common::snapshot(&service).await, heard());
+
+            clear().await;
+            for (index, &fails) in fails.iter().enumerate().take(facts.len()) {
+                LISTENER_FAILS.store(fails, Ordering::SeqCst);
+                let delivery = common::deliver(&service, base, &facts, index).await;
+                failed += usize::from(delivery.is_err());
+            }
+            LISTENER_FAILS.store(false, Ordering::SeqCst);
+            let replayed = service.replay().await.unwrap();
+            let disturbed = (common::snapshot(&service).await, heard());
+
+            assert_eq!(
+                undisturbed, disturbed,
+                "case {case}\nfacts: {facts:#?}\nfails: {fails:?}"
+            );
+            assert_eq!(replayed.unnotified, 0, "case {case}");
+
+            let again = service.replay().await.unwrap();
+            assert_eq!((again.notified, again.unnotified), (0, 0), "case {case}");
+            assert_eq!(heard(), Vec::new(), "case {case}");
+        }
+
+        if cases() >= 20 {
+            assert!(failed > 0, "no listener failed in any case");
+        }
+        clear().await;
     })
     .await;
 }

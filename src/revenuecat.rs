@@ -1005,13 +1005,17 @@ impl RevenueCat {
         Ok(())
     }
 
-    /// A user's entitlements an event applied earlier is about, as stored now: the ones of its
-    /// purchase, and any it was the last to change.
+    /// A user's entitlements an event applied earlier is about, as stored now: the ones it names
+    /// of its purchase (all of the purchase's when it names none), and any it was the last to
+    /// change.
     async fn entitlements_of(&self, user: &UserId, event: &WebhookEvent) -> laravel::Result<Vec<Entitlement>> {
         let mut entitlements = self.entitlements(user).await?;
         entitlements.retain(|entitlement| {
+            let named = event.entitlement_ids.is_empty() || event.entitlement_ids.contains(&entitlement.entitlement);
+
             entitlement.last_event_id.as_deref() == Some(event.id.as_str())
                 || (event.changes_entitlements()
+                    && named
                     && entitlement.product_id == event.product_id
                     && entitlement.store == event.store)
         });
