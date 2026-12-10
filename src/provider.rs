@@ -92,7 +92,11 @@ impl ServiceProvider for RevenueCatServiceProvider {
     }
 
     fn boot(&self, app: &Container) -> impl Future<Output = laravel::Result<()>> + Send {
-        let problem = app.config().section::<RevenueCatConfig>().problem();
+        let config = app.config().section::<RevenueCatConfig>();
+        let production = app.config().app.env.is_production();
+        let problem = config
+            .problem()
+            .or_else(|| production.then(|| config.problem_in_production()).flatten());
 
         async move {
             match problem {

@@ -1872,3 +1872,112 @@ async fn a_replay_notifies_no_one_of_an_applied_event_it_has_no_user_for(app: Ap
         0
     );
 }
+
+/// An application in production, which `refresh_database` refuses, so it has no tables: enough
+/// to boot it.
+fn in_production(envs: &[(&'static str, &'static str)]) -> laravel::foundation::ApplicationBuilder {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("APP_ENV", "production"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("REVENUECAT_WEBHOOK_AUTHORIZATION", AUTHORIZATION),
+        ])
+        .with_envs(envs.iter().copied())
+        .with_providers(|providers| {
+            providers.add(revenuecat_for_laravel::RevenueCatServiceProvider::new(
+                revenuecat_for_laravel::AppUserIdIsUserId,
+            ));
+        })
+}
+
+#[laravel::test]
+async fn a_production_application_boots_with_its_settings_in_order() {
+    in_production(&[]).create().boot().await.expect("booting should work");
+    in_production(&[
+        ("REVENUECAT_WEBHOOK_AUTHORIZATION", ""),
+        ("REVENUECAT_WEBHOOK_ROUTE", "false"),
+    ])
+    .create()
+    .boot()
+    .await
+    .expect("booting should work without a webhook");
+}
+
+#[laravel::test]
+async fn a_production_application_serving_the_webhook_needs_its_authorization() {
+    let error = in_production(&[("REVENUECAT_WEBHOOK_AUTHORIZATION", "")])
+        .create()
+        .boot()
+        .await
+        .expect_err("booting should fail")
+        .to_string();
+
+    assert!(error.contains("REVENUECAT_WEBHOOK_AUTHORIZATION is not set"), "{error}");
+
+    // Elsewhere it boots, and refuses every delivery.
+    configure()
+        .with_envs([("REVENUECAT_WEBHOOK_AUTHORIZATION", "")])
+        .create()
+        .boot()
+        .await
+        .expect("booting should work outside production");
+}
+
+#[laravel::test]
+async fn the_api_url_must_be_https_in_production() {
+    let error = in_production(&[("REVENUECAT_API_URL", "http://proxy.internal")])
+        .create()
+        .boot()
+        .await
+        .expect_err("booting should fail")
+        .to_string();
+    assert!(error.contains("REVENUECAT_API_URL"), "{error}");
+
+    configure()
+        .with_envs([("REVENUECAT_API_URL", "http://localhost:8080")])
+        .create()
+        .boot()
+        .await
+        .expect("booting should work outside production");
+
+    let error = configure()
+        .with_envs([("REVENUECAT_API_URL", "file:///etc/passwd")])
+        .create()
+        .boot()
+        .await
+        .expect_err("booting should fail")
+        .to_string();
+    assert!(error.contains("REVENUECAT_API_URL"), "{error}");
+}
+
+#[laravel::test]
+async fn either_header_is_accepted_while_the_previous_one_is_set() {
+    const PREVIOUS: &str = "Bearer the-header-before-the-rotation";
+    let app = configure()
+        .with_envs([("REVENUECAT_WEBHOOK_AUTHORIZATION_PREVIOUS", PREVIOUS)])
+        .create();
+
+    app.scope(async || {
+        let now = now_ms();
+        deliver(&app, &purchase("e1", "INITIAL_PURCHASE", "42", now, Some(FAR)))
+            .await
+            .assert_ok();
+        app.post("/api/revenuecat/webhook")
+            .header("authorization", PREVIOUS)
+            .body(body(&purchase("e2", "INITIAL_PURCHASE", "43", now, Some(FAR))))
+            .await
+            .assert_ok()
+            .assert_json_path("status", "processed");
+        app.post("/api/revenuecat/webhook")
+            .header("authorization", "Bearer some-other-header-of-the-same-size")
+            .body(body(&purchase("e3", "INITIAL_PURCHASE", "44", now, Some(FAR))))
+            .await
+            .assert_status(401);
+
+        assert!(has_pro(&app, "42").await);
+        assert!(has_pro(&app, "43").await);
+        assert!(!has_pro(&app, "44").await);
+    })
+    .await;
+}

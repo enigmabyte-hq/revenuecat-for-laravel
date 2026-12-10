@@ -12,7 +12,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
-use crate::config::RevenueCatConfig;
+use crate::config::{Accepted, RevenueCatConfig};
 use crate::event::{Access, EventType, InvalidPayload, WebhookEvent};
 use crate::ids::{AppUserId, EntitlementId, UserId};
 use crate::lengths;
@@ -318,6 +318,7 @@ impl std::ops::Deref for Verified {
 #[derive(Clone)]
 pub struct RevenueCat {
     config: RevenueCatConfig,
+    accepted: Accepted,
     users: Arc<dyn Users>,
 }
 
@@ -549,13 +550,25 @@ impl RevenueCat {
     pub const ENTITLEMENTS_TABLE: &'static str = ENTITLEMENTS;
 
     /// A service with these settings and users. The provider builds one for you; this is for
-    /// applications that wire things up themselves.
-    pub fn new(config: RevenueCatConfig, users: impl Users) -> Self {
-        Self::with_shared_users(config, Arc::new(users))
+    /// applications that wire things up themselves. Fails on the settings that stop an
+    /// application with the provider from booting: a short webhook authorization, an environment
+    /// that doesn't exist, an API URL that isn't a web address, or a default entitlement too long
+    /// to store.
+    pub fn new(config: RevenueCatConfig, users: impl Users) -> laravel::Result<Self> {
+        match config.problem() {
+            Some(problem) => Err(laravel::abort_with(500, format!("revenuecat-for-laravel: {problem}"))),
+            None => Ok(Self::with_shared_users(config, Arc::new(users))),
+        }
     }
 
     pub(crate) fn with_shared_users(config: RevenueCatConfig, users: Arc<dyn Users>) -> Self {
-        Self { config, users }
+        let accepted = Accepted::by(&config);
+
+        Self {
+            config,
+            accepted,
+            users,
+        }
     }
 
     /// The settings in use.
@@ -564,16 +577,22 @@ impl RevenueCat {
         &self.config
     }
 
-    /// Whether an `Authorization` header matches `REVENUECAT_WEBHOOK_AUTHORIZATION`. Always
-    /// `false` when that isn't set. Compared in constant time.
+    /// Whether an `Authorization` header matches `REVENUECAT_WEBHOOK_AUTHORIZATION`, or
+    /// `REVENUECAT_WEBHOOK_AUTHORIZATION_PREVIOUS` while that is set. Always `false` when neither
+    /// is set. Compared in constant time.
     #[must_use]
     pub fn authorized(&self, header: Option<&str>) -> bool {
-        let (Some(expected), Some(given)) = (self.config.webhook_authorization(), header.map(str::trim)) else {
+        let Some(given) = header.map(str::trim) else {
             return false;
         };
+        let given = Sha256::digest(given.as_bytes());
 
-        Sha256::digest(expected.as_bytes())
-            .ct_eq(&Sha256::digest(given.as_bytes()))
+        // Every configured value is compared, whichever matches.
+        self.config
+            .webhook_authorizations()
+            .fold(subtle::Choice::from(0), |matched, expected| {
+                matched | Sha256::digest(expected.as_bytes()).ct_eq(&given)
+            })
             .into()
     }
 
@@ -742,7 +761,7 @@ impl RevenueCat {
             event_id: event.id.clone(),
             environment: event.environment.clone(),
         };
-        if !self.config.accepts_environment(event.environment.as_ref()) {
+        if !self.accepted.environment(event.environment.as_ref()) {
             return Err(other_environment());
         }
         let access = event
@@ -752,7 +771,7 @@ impl RevenueCat {
             })?;
         // RevenueCat's temporary grants name no environment.
         let grants = access.is_some_and(Access::is_active) && event.event_type != EventType::TemporaryEntitlementGrant;
-        if grants && event.environment.is_none() && !self.config.accepts_unnamed_environment() {
+        if grants && event.environment.is_none() && !self.accepted.unnamed() {
             return Err(other_environment());
         }
 
@@ -1074,8 +1093,8 @@ impl RevenueCat {
                 .entitlements
                 .iter()
                 .filter(|entitlement| match &entitlement.environment {
-                    Some(environment) => self.config.accepts_environment(Some(environment)),
-                    None => self.config.accepts_unnamed_environment(),
+                    Some(environment) => self.accepted.environment(Some(environment)),
+                    None => self.accepted.unnamed(),
                 })
             {
                 let change = Change {
@@ -1171,7 +1190,7 @@ impl RevenueCat {
     }
 
     fn grants_access_at(&self, entitlement: &Entitlement, moment: Timestamp) -> bool {
-        entitlement.is_current_at(moment) && self.config.accepts_environment(entitlement.environment.as_ref())
+        entitlement.is_current_at(moment) && self.accepted.environment(entitlement.environment.as_ref())
     }
 
     /// Whether the user has this entitlement now, from any purchase. Declare your entitlements
@@ -1381,12 +1400,12 @@ mod tests {
     use crate::users::AppUserIdIsUserId;
 
     fn service(authorization: Option<&str>) -> RevenueCat {
-        RevenueCat::new(
+        RevenueCat::with_shared_users(
             RevenueCatConfig {
                 webhook_authorization: authorization.map(str::to_owned),
                 ..RevenueCatConfig::default()
             },
-            AppUserIdIsUserId,
+            Arc::new(AppUserIdIsUserId),
         )
     }
 
@@ -1399,6 +1418,40 @@ mod tests {
         assert!(!service.authorized(Some(&SECRET[..SECRET.len() - 1])));
         assert!(!service.authorized(Some(&SECRET.to_lowercase())));
         assert!(!service.authorized(None));
+    }
+
+    #[test]
+    fn the_previous_header_is_authorized_while_it_is_set() {
+        const PREVIOUS: &str = "Bearer fedcba9876543210FEDCBA9876543210";
+        let rotating = RevenueCat::new(
+            RevenueCatConfig {
+                webhook_authorization: Some(SECRET.to_owned()),
+                webhook_authorization_previous: Some(PREVIOUS.to_owned()),
+                ..RevenueCatConfig::default()
+            },
+            AppUserIdIsUserId,
+        )
+        .unwrap();
+
+        assert!(rotating.authorized(Some(SECRET)));
+        assert!(rotating.authorized(Some(PREVIOUS)));
+        assert!(!rotating.authorized(Some(&format!("{SECRET}{PREVIOUS}"))));
+        assert!(!rotating.authorized(Some("")));
+        assert!(!service(Some(SECRET)).authorized(Some(PREVIOUS)));
+
+        let short = RevenueCatConfig {
+            webhook_authorization: Some(SECRET.to_owned()),
+            webhook_authorization_previous: Some("Bearer s3cret".to_owned()),
+            ..RevenueCatConfig::default()
+        };
+        let error = RevenueCat::new(short.clone(), AppUserIdIsUserId).unwrap_err();
+        assert!(
+            error.to_string().contains("REVENUECAT_WEBHOOK_AUTHORIZATION_PREVIOUS"),
+            "{error}"
+        );
+        let short = RevenueCat::with_shared_users(short, Arc::new(AppUserIdIsUserId));
+        assert!(short.authorized(Some(SECRET)));
+        assert!(!short.authorized(Some("Bearer s3cret")));
     }
 
     #[test]
