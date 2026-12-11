@@ -1324,8 +1324,11 @@ async fn claim(
     row: &db::Builder,
     insert: impl AsyncFnOnce() -> laravel::Result<u64>,
 ) -> laravel::Result<()> {
-    if driver == Driver::Sqlite {
-        row.clone().update(values! { id: col("id") }).await?;
+    match driver {
+        Driver::Sqlite => {
+            row.clone().update(values! { id: col("id") }).await?;
+        }
+        Driver::MySql | Driver::MariaDb | Driver::Postgres => {}
     }
     if !row.exists().await? {
         insert().await?;
