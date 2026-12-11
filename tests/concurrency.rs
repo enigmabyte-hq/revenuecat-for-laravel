@@ -19,8 +19,13 @@ const RACERS: usize = 12;
 const ROUNDS: usize = 10;
 const ATTEMPTS: &str = "25";
 const DAY: i64 = 86_400_000;
+const ALLOWED_DEADLOCKS: usize = 4;
 
 fn create() -> Application {
+    create_with_attempts(ATTEMPTS)
+}
+
+fn create_with_attempts(attempts: &str) -> Application {
     let sqlite = concat!(
         "sqlite://",
         env!("CARGO_MANIFEST_DIR"),
@@ -35,7 +40,7 @@ fn create() -> Application {
         // may need one attempt per other racer, plus some for deadlocks.
         .with_envs([
             ("DATABASE_URL", database.as_str()),
-            ("REVENUECAT_TRANSACTION_ATTEMPTS", ATTEMPTS),
+            ("REVENUECAT_TRANSACTION_ATTEMPTS", attempts),
         ])
         .with_providers(|providers| {
             providers.add(RevenueCatServiceProvider::new(AppUserIdIsUserId));
@@ -190,6 +195,55 @@ async fn racing_deliveries_apply_each_event_once_and_the_newest_wins() {
 
         assert_eq!(rows("revenuecat_events").await, (ROUNDS * (1 + RACERS + 1)) as u64);
 
+        db::table("revenuecat_events").delete().await.unwrap();
+        db::table("revenuecat_entitlements").delete().await.unwrap();
+    })
+    .await;
+
+    first_purchases_of_different_users_take_no_shared_locks().await;
+}
+
+/// Racing first purchases of different users touch no row in common, so they don't wait on each
+/// other's locks. Each gets one attempt. MySQL and MariaDB can still, rarely, report a deadlock between two
+/// inserts into the same index gap, so a few may fail; a lock taken on a row that isn't there yet
+/// fails many.
+async fn first_purchases_of_different_users_take_no_shared_locks() {
+    let app = create_with_attempts("1");
+
+    app.scope(async || {
+        let revenuecat = app.resolve::<RevenueCat>().await;
+        let base = laravel::now().timestamp().as_millisecond();
+
+        let mut failed = 0;
+        for round in 0..ROUNDS {
+            db::table("revenuecat_events").delete().await.unwrap();
+            db::table("revenuecat_entitlements").delete().await.unwrap();
+
+            let events: Vec<Verified> = (0..RACERS)
+                .map(|racer| {
+                    let user = format!("first-{round}-{racer}");
+                    event(
+                        &format!("first-{round}-{racer}"),
+                        "INITIAL_PURCHASE",
+                        &user,
+                        base,
+                        base + DAY,
+                    )
+                })
+                .collect();
+            let handled = all(events.iter().map(|event| revenuecat.process(event))).await;
+
+            failed += handled
+                .iter()
+                .filter(|handled| !matches!(handled, Ok(Handled::Processed { .. })))
+                .count();
+        }
+
+        assert!(
+            failed <= ALLOWED_DEADLOCKS,
+            "{failed} of {} first purchases failed",
+            ROUNDS * RACERS
+        );
         db::table("revenuecat_events").delete().await.unwrap();
         db::table("revenuecat_entitlements").delete().await.unwrap();
     })
