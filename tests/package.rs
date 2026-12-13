@@ -826,8 +826,7 @@ async fn a_replayed_event_without_a_time_counts_from_its_first_delivery(app: App
 
 #[laravel::test]
 async fn a_short_webhook_authorization_stops_the_application_from_booting() {
-    let error = configure()
-        .with_envs([("REVENUECAT_WEBHOOK_AUTHORIZATION", "Bearer s3cret")])
+    let error = outside_production(&[("REVENUECAT_WEBHOOK_AUTHORIZATION", "Bearer s3cret")])
         .create()
         .boot()
         .await
@@ -970,8 +969,7 @@ async fn a_subscription_cancelled_by_customer_support_loses_access_at_once(app: 
 
 #[laravel::test]
 async fn an_unknown_environment_name_stops_the_application_from_booting() {
-    let error = configure()
-        .with_envs([("REVENUECAT_ENVIRONMENTS", "PRODUCTION,STAGING")])
+    let error = outside_production(&[("REVENUECAT_ENVIRONMENTS", "PRODUCTION,STAGING")])
         .create()
         .boot()
         .await
@@ -1680,8 +1678,7 @@ async fn a_failed_refresh_does_not_name_the_customer() {
 
 #[laravel::test]
 async fn a_default_entitlement_that_does_not_fit_stops_the_application_from_booting() {
-    let error = configure()
-        .with_envs([("REVENUECAT_DEFAULT_ENTITLEMENT", "d".repeat(256).as_str())])
+    let error = outside_production(&[("REVENUECAT_DEFAULT_ENTITLEMENT", "d".repeat(256).as_str())])
         .create()
         .boot()
         .await
@@ -2098,11 +2095,21 @@ async fn a_replay_notifies_no_one_of_an_applied_event_it_has_no_user_for(app: Ap
 
 /// An application in production, which `refresh_database` refuses, so it has no tables: enough
 /// to boot it.
-fn in_production(envs: &[(&'static str, &'static str)]) -> laravel::foundation::ApplicationBuilder {
+fn in_production(envs: &[(&str, &str)]) -> laravel::foundation::ApplicationBuilder {
+    in_memory("production", envs)
+}
+
+/// An application a test only boots. It has an in-memory database, because an application dropped
+/// on a test database keeps that database's write lock until its connections close.
+fn outside_production(envs: &[(&str, &str)]) -> laravel::foundation::ApplicationBuilder {
+    in_memory("testing", envs)
+}
+
+fn in_memory(app_env: &str, envs: &[(&str, &str)]) -> laravel::foundation::ApplicationBuilder {
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_envs([
-            ("APP_ENV", "production"),
+            ("APP_ENV", app_env),
             ("DATABASE_URL", "sqlite::memory:"),
             ("REVENUECAT_WEBHOOK_AUTHORIZATION", AUTHORIZATION),
         ])
@@ -2139,8 +2146,7 @@ async fn a_production_application_serving_the_webhook_needs_its_authorization() 
     assert!(error.contains("REVENUECAT_WEBHOOK_AUTHORIZATION is not set"), "{error}");
 
     // Elsewhere it boots, and refuses every delivery.
-    configure()
-        .with_envs([("REVENUECAT_WEBHOOK_AUTHORIZATION", "")])
+    outside_production(&[("REVENUECAT_WEBHOOK_AUTHORIZATION", "")])
         .create()
         .boot()
         .await
@@ -2157,15 +2163,13 @@ async fn the_api_url_must_be_https_in_production() {
         .to_string();
     assert!(error.contains("REVENUECAT_API_URL"), "{error}");
 
-    configure()
-        .with_envs([("REVENUECAT_API_URL", "http://localhost:8080")])
+    outside_production(&[("REVENUECAT_API_URL", "http://localhost:8080")])
         .create()
         .boot()
         .await
         .expect("booting should work outside production");
 
-    let error = configure()
-        .with_envs([("REVENUECAT_API_URL", "file:///etc/passwd")])
+    let error = outside_production(&[("REVENUECAT_API_URL", "file:///etc/passwd")])
         .create()
         .boot()
         .await
