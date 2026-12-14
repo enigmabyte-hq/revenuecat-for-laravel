@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use revenuecat_for_laravel::{Environment, Store, Subscriber, WebhookEvent};
+use revenuecat_for_laravel::{Environment, PeriodType, Store, Subscriber, WebhookEvent};
 use serde_json::Value;
 
 const ANON_87C: &str = "$RCAnonymousID:87c6049c58069238dce29853916d624c";
@@ -330,6 +330,101 @@ fn the_sample_subscriber_reads_as_expected() {
     assert_eq!(pro_cat.period_type, None);
     assert_eq!(pro_cat.purchased_at_ms, Some(1_554_501_165_000));
     assert_eq!(pro_cat.expires_at_ms, None);
+}
+
+/// Answers recorded from RevenueCat's API for one customer: new, after a Test Store purchase and
+/// after its first renewal.
+#[test]
+fn recorded_subscribers_read_as_expected() {
+    let read = |file: &str| {
+        let response: Value = serde_json::from_slice(&fixture(&format!("recorded/{file}"))).unwrap();
+        Subscriber::from_response(&response).unwrap()
+    };
+
+    let new = read("new-customer.json");
+    assert_eq!(new.request_date_ms, Some(1_797_234_572_173));
+    assert_eq!(new.app_user_ids(), ["crate-test-user-1"]);
+    assert_eq!(new.entitlements, []);
+
+    for (file, purchased_at_ms, expires_at_ms) in [
+        ("test-store-purchase.json", 1_797_234_847_000, 1_797_235_147_000),
+        ("test-store-renewal.json", 1_797_235_147_000, 1_797_235_447_000),
+    ] {
+        let subscriber = read(file);
+        assert_eq!(subscriber.app_user_ids(), ["crate-test-user-1"], "{file}");
+        assert_eq!(subscriber.entitlements.len(), 1, "{file}");
+
+        let pro = &subscriber.entitlements[0];
+        assert_eq!(pro.entitlement, "pro", "{file}");
+        assert_eq!(pro.product_id.as_deref(), Some("pro_monthly"), "{file}");
+        assert_eq!(pro.store, Some(Store::TestStore), "{file}");
+        assert_eq!(pro.environment, Some(Environment::Sandbox), "{file}");
+        assert_eq!(
+            pro.period_type.as_ref().map(PeriodType::as_str),
+            Some("NORMAL"),
+            "{file}"
+        );
+        assert_eq!(pro.purchased_at_ms, Some(purchased_at_ms), "{file}");
+        assert_eq!(pro.expires_at_ms, Some(expires_at_ms), "{file}");
+        assert_eq!(pro.grace_period_expires_at_ms, None, "{file}");
+    }
+}
+
+/// The recorded answers give store and environment through documented fields, and carry none of
+/// the fields the parser reads only as a fallback.
+#[test]
+fn recorded_subscribers_use_documented_fields() {
+    for file in [
+        "new-customer.json",
+        "test-store-purchase.json",
+        "test-store-renewal.json",
+    ] {
+        let response: Value = serde_json::from_slice(&fixture(&format!("recorded/{file}"))).unwrap();
+        let mut fields = BTreeSet::new();
+        value_fields(&response, "", &mut fields);
+
+        for field in UNDOCUMENTED {
+            assert!(!fields.contains(*field), "{file} has {field}");
+        }
+        if file != "new-customer.json" {
+            for field in [
+                "subscriber.subscriptions.*.store",
+                "subscriber.subscriptions.*.is_sandbox",
+            ] {
+                assert!(fields.contains(field), "{file} lacks {field}");
+            }
+        }
+    }
+}
+
+/// Every property path in a JSON value, written as `schema_fields` writes them.
+fn value_fields(value: &Value, path: &str, fields: &mut BTreeSet<String>) {
+    let join = |name: &str| {
+        if path.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{path}.{name}")
+        }
+    };
+    match value {
+        Value::Object(object) => {
+            for (name, value) in object {
+                // Entitlements, subscriptions and purchases are maps keyed by identifier.
+                let keyed = ["entitlements", "subscriptions", "non_subscriptions", "other_purchases"]
+                    .iter()
+                    .any(|map| path.ends_with(map));
+                let field = if keyed { join("*") } else { join(name) };
+                fields.insert(field.clone());
+                value_fields(value, &field, fields);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                value_fields(item, &format!("{path}[]"), fields);
+            }
+        }
+        _ => {}
+    }
 }
 
 #[test]
