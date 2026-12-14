@@ -1,8 +1,8 @@
-# Fixtures from RevenueCat's documentation
+# Fixtures from RevenueCat
 
-Every file here is copied unchanged from RevenueCat's public documentation, fetched on
-2026-12-09. Nothing was taken from a real RevenueCat account or API call. `tests/samples.rs`
-checks that the package reads each one as expected.
+The files in `webhooks/` and `rest-v1/` are copied unchanged from RevenueCat's public
+documentation, fetched on 2026-12-09. The files in `recorded/` are answers from RevenueCat's API
+for a test project. `tests/samples.rs` checks that the package reads each one as expected.
 
 Each JSON file is the text of one fenced code block, as served by the Markdown version of the
 page (the page URL with `.md` added), with a final newline. Indentation differs from file to
@@ -49,6 +49,19 @@ sample, named after the sample's heading:
   <https://www.revenuecat.com/docs/redocusaurus/openapi-v1-customers.yaml>.
 - `openapi-v1-customer-info-model.yaml`: the full schema of a customer, from
   <https://www.revenuecat.com/docs/redocusaurus/openapi-v1-customer-info-model.yaml>.
+
+## Recorded answers (`recorded/`)
+
+Each file is the body of one `GET /v1/subscribers/crate-test-user-1` answer, fetched on
+2026-12-14 from a RevenueCat project that has only the Test Store, one entitlement (`pro`) and one
+monthly subscription product (`pro_monthly`), with a final newline added. The purchase was made
+with RevenueCat's Web SDK and a Test Store API key, where a month lasts five minutes.
+
+| File | Answer |
+| --- | --- |
+| `new-customer.json` | The first request for the customer, which created it (`201 Created`) |
+| `test-store-purchase.json` | After the purchase of `pro_monthly` |
+| `test-store-renewal.json` | After its first renewal |
 
 ## Updating
 

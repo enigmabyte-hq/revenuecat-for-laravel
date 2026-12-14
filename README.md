@@ -20,7 +20,7 @@ if revenuecat.has_active(&UserId::new(user.id.to_string()), Access::Pro).await? 
 
 RevenueCat sends your backend a webhook for every purchase, renewal, cancellation and expiry. The package serves that webhook, checks its `Authorization` header, records each event once, and keeps a table of entitlements per user. Deliveries can arrive more than once and in any order: an event older than what is already stored for a purchase leaves it alone.
 
-You can also refresh a user straight from RevenueCat's REST API, for example right after a purchase in the app or to repair a missed webhook.
+You can also refresh a user straight from RevenueCat's REST API, for example right after a purchase in the app or to repair a missed webhook. RevenueCat creates the customer when it doesn't have one yet.
 
 It works on PostgreSQL, MySQL, MariaDB and SQLite.
 

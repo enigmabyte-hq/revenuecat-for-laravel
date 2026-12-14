@@ -715,3 +715,104 @@ async fn a_refresh_leaves_alone_what_revenuecat_lists_without_an_environment() {
     })
     .await;
 }
+
+/// A Test Store subscription as RevenueCat answers for it (`tests/fixtures/recorded/`), bought
+/// at any time and renewed any number of times, each answer refreshed in turn: the user keeps
+/// one entitlement, from the Test Store, that ends at the newest expiry and grants access only
+/// while that is ahead. Where sandbox purchases don't count, nothing is stored.
+#[laravel::test]
+async fn refreshes_through_test_store_renewals_follow_the_newest_answer() {
+    for environments in ["PRODUCTION,SANDBOX", "PRODUCTION"] {
+        let app = common::configure()
+            .with_envs([("REVENUECAT_ENVIRONMENTS", environments)])
+            .create();
+        follow_test_store_renewals(app, environments.contains("SANDBOX")).await;
+    }
+}
+
+async fn follow_test_store_renewals(app: laravel::testing::prelude::Application, sandbox_counts: bool) {
+    let recorded: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/recorded/test-store-purchase.json"
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let minute = 60_000_i64;
+    let mut runner = TestRunner::new(Config::default());
+    let inputs = (
+        -120 * minute..60 * minute,
+        (60..3600_i64).prop_map(|seconds| seconds * 1000),
+        1..6_usize,
+        prop::bool::ANY,
+    );
+
+    app.scope(async || {
+        let service = app.resolve::<RevenueCat>().await;
+        let user = common::user("crate-test-user-1");
+        let app_user_id = AppUserId::new("crate-test-user-1");
+        let (mut granted, mut refused) = (0, 0);
+
+        for case in 0..cases() {
+            let (bought_in, period, answers, sandbox) = inputs.new_tree(&mut runner).unwrap().current();
+            db::table("revenuecat_entitlements").delete().await.unwrap();
+            let bought = (common::now_ms() + bought_in).div_euclid(1000) * 1000;
+
+            for renewal in 0..answers {
+                let starts = bought + period * i64::try_from(renewal).unwrap();
+                let ends = starts + period;
+                let mut answer = recorded.clone();
+                answer["request_date_ms"] = json!(common::now_ms());
+                answer["subscriber"]["entitlements"]["pro"]["purchase_date"] = json!(date(starts));
+                answer["subscriber"]["entitlements"]["pro"]["expires_date"] = json!(date(ends));
+                let subscription = &mut answer["subscriber"]["subscriptions"]["pro_monthly"];
+                subscription["purchase_date"] = json!(date(starts));
+                subscription["expires_date"] = json!(date(ends));
+                subscription["is_sandbox"] = json!(sandbox);
+                let subscriber = Subscriber::from_response(&answer).unwrap();
+
+                let stored = service
+                    .apply_subscriber(&user, &app_user_id, &subscriber)
+                    .await
+                    .unwrap();
+
+                if sandbox && !sandbox_counts {
+                    assert_eq!(stored, Vec::new(), "case {case}, answer {renewal}");
+                    refused += usize::from(renewal + 1 == answers);
+                    continue;
+                }
+                assert_eq!(stored.len(), 1, "case {case}, answer {renewal}");
+                let pro = &stored[0];
+                assert_eq!(pro.store, Some(Store::TestStore), "case {case}");
+                let environment = if sandbox {
+                    Environment::Sandbox
+                } else {
+                    Environment::Production
+                };
+                assert_eq!(pro.environment.as_ref(), Some(&environment), "case {case}");
+                assert_eq!(
+                    pro.expires_at.map(laravel::time::Timestamp::as_millisecond),
+                    Some(ends),
+                    "case {case}"
+                );
+                let grants = ends > common::now_ms() && (sandbox_counts || !sandbox);
+                assert_eq!(service.grants_access(pro), grants, "case {case}, answer {renewal}");
+                if renewal + 1 == answers {
+                    if grants { granted += 1 } else { refused += 1 }
+                }
+            }
+        }
+
+        if cases() >= 20 {
+            assert!(granted > 0 && refused > 0, "{granted} granted, {refused} refused");
+        }
+        db::table("revenuecat_entitlements").delete().await.unwrap();
+    })
+    .await;
+}
+
+/// A time in milliseconds as RevenueCat writes dates.
+fn date(ms: i64) -> String {
+    laravel::time::Timestamp::from_millisecond(ms).unwrap().to_string()
+}
