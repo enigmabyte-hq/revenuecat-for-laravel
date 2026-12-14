@@ -54,7 +54,7 @@ sample, named after the sample's heading:
 
 Each file is the body of one `GET /v1/subscribers/crate-test-user-1` answer, fetched on
 2026-12-14 from a RevenueCat project that has only the Test Store, one entitlement (`pro`) and one
-monthly subscription product (`pro_monthly`), with a final newline added. The purchase was made
+monthly subscription product (`pro_monthly`), unchanged. The purchase was made
 with RevenueCat's Web SDK and a Test Store API key, where a month lasts five minutes.
 
 | File | Answer |
