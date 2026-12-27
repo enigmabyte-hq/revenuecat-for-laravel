@@ -26,7 +26,7 @@ It works on PostgreSQL, MySQL, MariaDB and SQLite.
 
 ## Installation
 
-Requires Rust 1.99 and Laravel for Rust 0.5.
+Requires Rust 1.99 and Laravel for Rust 0.7.
 
 ```shell
 cargo add revenuecat-for-laravel
